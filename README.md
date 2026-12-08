@@ -1,1 +1,233 @@
-# Making your agent capable of recursive self-improvement
+# Super-RSI
+
+跨 harness 的 agent 经验学习系统：从真实任务日志生成经验，在相似任务中召回，并把经过外部验证的经验可选地发布为可移植、可回滚的 Agent Skill。
+
+Super-RSI 不训练模型、不修改权重，也不要求用户维护手工预测记录。默认流程只有：
+
+```text
+Kimi/Codex 日志 → Episode → provisional Lesson → 相似任务 Recall
+```
+
+需要证明经验确实有效时，Recall 会自动留下轻量的事前复用记录，后续真实结果再形成 Evidence。stable、评测、审批、导出和回滚都是按需能力。
+
+## 安装
+
+需要 Python 3.11+，运行时只使用标准库，包括 `sqlite3`。不需要向量数据库、常驻服务或额外 LLM API key。
+
+```bash
+./install.sh
+```
+
+安装程序会创建 `.venv`、检测本地 harness、安装 Super-RSI 元 Skill，并为支持日志学习的 Kimi/Codex 安装 SessionEnd 钩子和 macOS launchd 任务。
+
+交给 Agent 安装时，请让它遵循 [QUICKSTART.md 的 Agent 安装流程](QUICKSTART.md#agent-安装流程)：检查本地 CLI 与当前生效的模型/服务配置，用合成日志验证 Kimi、Codex 的评审能力，再自动生成带 `--reviewer` 和 `--fallback-reviewer` 的安装命令。主工具优先沿用用户指定或已有设置；首次安装从探测通过的候选中选择，优先当前 Agent 所属的受支持工具，否则按 Codex、Kimi 排序，其余通过的工具作为备用。仅有一个通过时不配置备用，没有通过时先安装 CLI 和 Skill。
+
+Agent 只提取非敏感配置元信息，认证由各 CLI 自行读取；探测不使用真实任务日志、不写生产学习数据。Skill 安装目标和评审候选分别判断，Claude、OpenCode 当前可以安装 Skill，尚不能加入评审列表。直接运行 `./install.sh` 仍沿用已有设置或各来源原有评审方式；根据探测结果生成参数由安装 Agent 完成。
+
+让 Codex 统一评审 Kimi 和 Codex 的任务日志，可以在安装或更新时指定：
+
+```bash
+./install.sh --force --reviewer codex
+```
+
+`--reviewer` 可选 `kimi` 或 `codex`，设置保存在 `~/.super-rsi/setup.json`，供定时学习和 SessionEnd 处理使用。重新安装时省略该参数会保留已有选择；没有保存的选择时，继续由各日志来源使用原有评审方式。
+
+也可以配置备用评审者，例如优先 Codex、不可用时尝试 Kimi：
+
+```bash
+./install.sh --force --reviewer codex --fallback-reviewer kimi
+```
+
+`--fallback-reviewer` 可以重复，按配置顺序去重后尝试，保存为 `setup.json` 中的 `fallback_reviewers`。默认空列表，保持原有行为；重新安装时省略该参数会保留已有配置。`--no-failover` 清除备用选择，不能与 `--fallback-reviewer` 同时使用。评审调用沿用各本地 CLI 的模型和凭证配置。
+
+只安装 CLI、不启用自动化：
+
+```bash
+./install.sh --no-auto
+```
+
+预览自动安装：
+
+```bash
+./install.sh --dry-run
+```
+
+Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会绕过这项安全检查。非 macOS 环境可由 agent 使用 systemd user timer 或用户 cron。
+
+## 日常使用
+
+正常向 agent 交代任务即可。需要立即学习时：
+
+```bash
+.venv/bin/super-rsi auto
+```
+
+只在本次运行中改用 Codex 评审：
+
+```bash
+.venv/bin/super-rsi auto --reviewer codex
+```
+
+本次覆盖不会更改保存的选择。`--source` 控制收集哪些来源的日志，`--reviewer` 控制由谁评审；使用 Codex 评审不会将 Kimi 日志改记为 Codex，Episode 的 harness、项目和会话仍来自原始日志。
+
+`auto` 也接受重复的 `--fallback-reviewer`，用于本次运行的备用选择。仅在本次关闭故障切换：
+
+```bash
+.venv/bin/super-rsi auto --no-failover
+```
+
+每条日志先由主评审者处理；CLI 无法启动、退出码非零或超时时，才按顺序切换到备用。JSON 格式、会话身份或证据校验失败不会触发切换。同一批次会跳过已判定不可用的评审者，下一批次重新尝试主评审者。`--timeout-seconds` 是每条日志的总时间预算，在剩余评审者之间分配，不会按评审者数量倍增。
+
+备用评审成功时，该日志只标记一次已评审，记录实际评审者和尝试过程；成功切换本身不计为批次失败。全部不可用时，日志保持待评审，并沿用 1 小时退避后重试。备用配置不代表备用 CLI 当前可用。
+
+查看真正需要注意的事项：
+
+```bash
+.venv/bin/super-rsi next
+```
+
+检查接入状态：
+
+```bash
+.venv/bin/super-rsi doctor
+```
+
+定时任务每 5 分钟检查一次，默认只评审已静默 10 分钟的会话。SessionEnd 钩子会立即后台处理刚结束的会话。重复同步和评审由 SQLite 唯一约束保证幂等，失败评审退避 1 小时。
+
+自动安装默认启用 macOS 系统通知：评审失败、stable Lesson 可生成候选或候选等待评测/批准时主动提醒。相同事项不会重复通知，事项消失后再出现会重新提醒；通知失败不会中断学习。首次使用时需允许系统通知权限。可通过 `./install.sh --no-notify` 关闭。
+
+## 召回经验
+
+在相似任务开始前，agent 执行：
+
+```bash
+.venv/bin/super-rsi recall \
+  --query "Python 测试收集数量" \
+  --query "Python tests collected" \
+  --capability test \
+  --project project-a \
+  --task-id task-b \
+  --session-id codex-session-b \
+  --harness codex
+```
+
+`--query` 可以重复，建议一次提供 2–3 个中英文或同义改写；已有的单查询命令继续可用。Python 接口 `LearningEngine.recall` 同样接受字符串或字符串列表。结果按 Lesson 去重，每条经验取各查询中的最高匹配分。
+
+检索逻辑复用 super-memory 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。它不会自动翻译，因此中文查询需要由 Agent 补充英文改写，才能匹配纯英文经验。
+
+将示例中的 project 替换为日志中使用的实际项目标识或完整目录路径；`--capability` 只填写当前可用的能力，可以重复。任务、会话和 harness 也必须使用实际值。
+
+返回结果只包含 Agent 需要的短字段：Lesson ID、规则、scope、状态、匹配分和召回模式。
+
+`match_score` 表示关键词匹配程度，不代表经验的可信度；可信状态由外部证据决定。Agent 仍需检查 `scope.when` 和 `scope.not_when`，判断经验是否适用于当前任务。
+
+- `provisional_hypothesis`：从日志总结出，仍需验证。
+- `verified_rule`：已经满足外部证据门控。
+
+提供 `task-id/session-id/harness` 时，系统会自动写入一条 Recall；一次多查询调用也只记录一条，关联最终返回的经验。这就是前瞻复用所需的事前记录。省略任务上下文时，`recall` 是纯查询，不写数据。
+
+默认只召回当前 project 和人工公开的 user 级经验。跨项目召回必须显式添加 `--include-other-projects`。
+
+声明性事实、偏好和项目约定由各自的记忆系统负责。例如 super-memory 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
+
+## 经验如何成为 stable
+
+事后日志无需 Prediction 就能生成 provisional Lesson，但不能仅凭模型总结成为 stable。
+
+stable 必须同时满足：
+
+1. 至少两个独立 session 的正向外部证据。
+2. Lesson 创建之后、后续 Episode 关闭之前存在一次包含该 Lesson 的 Recall。
+3. 这次复用由 `tool/test/user` 结果证明为 `helped`。
+4. 没有未解决的外部 `harmed` 反例。
+
+`self_assessment` 和 `unknown` 可以作为评审内容保存，但不能支撑 stable。状态由确定性代码自动计算，不需要 `promote`，评审 worker 也不能直接指定 stable。
+
+## 可选：发布 Skill
+
+当 `next` 提示有尚未生成候选的 stable Lesson：
+
+```bash
+.venv/bin/super-rsi draft lesson_... --skill-name testing-verification
+```
+
+检查候选后，由人工批准：
+
+```bash
+.venv/bin/super-rsi approve revision_...
+```
+
+导出到不同 harness：
+
+```bash
+.venv/bin/super-rsi export testing-verification --harness kimi
+.venv/bin/super-rsi export testing-verification --harness codex
+.venv/bin/super-rsi export testing-verification --harness claude
+.venv/bin/super-rsi export testing-verification --harness opencode
+```
+
+回滚当前发布版本：
+
+```bash
+.venv/bin/super-rsi rollback revision_... --approved-by your-name
+```
+
+发布保留 base hash、锁定、目标副本修改保护、发布前快照和单次回滚。包含 `scripts/` 的候选必须先通过显式 holdout 评测：
+
+```bash
+.venv/bin/super-rsi evaluate revision_... \
+  --source kimi --data @held-out-cases.json --allow-execution
+```
+
+评测在隔离临时目录中比较 baseline/candidate，并自动把报告关联到候选。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+
+人工改写并脱敏 stable Lesson 后，可公开为 user 级副本：
+
+```bash
+.venv/bin/super-rsi publicize lesson_... --approved-by your-name --data '{
+  "statement": "在自动化测试验证中检查测试收集数量",
+  "scope": {"when": "项目预期包含测试", "not_when": "项目明确没有测试"}
+}'
+```
+
+## 从旧版本迁移
+
+新版使用 SQLite，不再维护事件 JSON 和投影 JSON 两套数据。旧底层命令不再提供兼容 shim。
+
+显式迁移旧数据：
+
+```bash
+.venv/bin/super-rsi --home ~/.super-rsi-v3 migrate --from ~/.super-rsi
+```
+
+迁移会导入日志游标、Episode、Lesson、历史召回、证据和 Skill 元数据。旧目录保持不变，重复迁移幂等。无法证明前瞻复用的历史经验会保持 provisional，不会伪造 stable。
+
+也可迁移回同一个 HOME；旧 JSON 文件不会被自动删除。
+
+## 数据与边界
+
+```text
+~/.super-rsi/
+  state.db                 # 日志、经验、召回、证据及发布元数据
+  notifications.json       # 系统通知去重状态
+  skills/                  # canonical Skill
+  candidates/              # 待审批候选
+  revision_blobs/          # 发布前后快照
+  archive/                 # 可恢复归档
+  setup.json               # harness 与调度配置
+```
+
+- 原始 transcript、工具结果和 worker 输出都是不可信输入。
+- 日志片段与游标原子提交，评审结果与 reviewed 标记原子提交。
+- 自动学习只生成 Episode、Lesson 和 Evidence，不自动发布 Skill。
+- 跨项目公开、发布、脚本评测、回滚和强制覆盖保留人工边界。
+- 自动生成的脚本没有隐式执行权限。
+
+## 验证
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q src tests
+```
+
+测试覆盖 SQLite 事务与幂等、日志适配、Recall/Evidence 状态机、后台自动化、迁移、CLI 端到端、Skill 发布/回滚和隔离评测。

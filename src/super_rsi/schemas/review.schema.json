@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://super-rsi.local/schemas/review.schema.json",
+  "title": "Super-RSI Review Protocol",
+  "version": 1,
+  "type": "object",
+  "required": ["task_id", "session_id", "outcome", "observations", "applications", "lesson"],
+  "properties": {
+    "task_id": {"type": "string", "minLength": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "outcome": {"enum": ["success", "failure", "partial", "unknown"]},
+    "surprise": {"type": "string", "description": "Observed mismatch with a concrete prior expectation from the transcript"},
+    "causal_hypothesis": {"type": "string", "description": "Mechanism explaining the surprise; required and non-empty when surprise is non-empty"},
+    "alternative_explanations": {"type": "array", "items": {"type": "string"}},
+    "observations": {"type": "array", "items": {"$ref": "#/$defs/Observation"}},
+    "applications": {"type": "array", "items": {"$ref": "#/$defs/Evidence"}},
+    "lesson": {"anyOf": [{"$ref": "#/$defs/LessonCandidate"}, {"type": "null"}]}
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["surprise"],
+        "properties": {"surprise": {"type": "string", "minLength": 1}}
+      },
+      "then": {
+        "required": ["causal_hypothesis"],
+        "properties": {"causal_hypothesis": {"type": "string", "minLength": 1}}
+      }
+    }
+  ],
+  "$defs": {
+    "Observation": {
+      "type": "object",
+      "required": ["source", "summary"],
+      "properties": {
+        "source": {"enum": ["tool", "test", "user", "self_assessment", "unknown"]},
+        "summary": {"type": "string", "minLength": 1}
+      }
+    },
+    "LessonCandidate": {
+      "type": "object",
+      "required": ["statement", "scope"],
+      "properties": {
+        "statement": {"type": "string", "minLength": 1},
+        "scope": {
+          "type": "object",
+          "required": ["when"],
+          "properties": {
+            "when": {"type": "string", "minLength": 1},
+            "not_when": {"type": "string"}
+          }
+        },
+        "required_capabilities": {"type": "array", "items": {"type": "string"}},
+        "observation_index": {"type": "integer", "minimum": 0}
+      }
+    },
+    "Evidence": {
+      "type": "object",
+      "required": ["lesson_id", "observation_index", "result"],
+      "properties": {
+        "lesson_id": {"type": "string", "minLength": 1},
+        "recall_id": {"type": "string"},
+        "observation_index": {"type": "integer", "minimum": 0},
+        "result": {"enum": ["helped", "harmed", "no_effect", "unknown"]}
+      }
+    }
+  }
+}
