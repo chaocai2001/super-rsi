@@ -17,7 +17,7 @@ from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
 from .engine import LearningEngine
 from .ingest import HarnessIngest
-from .review import apply_review, pending_transcript_events, review_with_failover, run_review_worker, transcript_from_event
+from .review import review_with_failover, run_review_worker, transcript_from_event
 from .schema import EvidenceError, ValidationError
 from .skills import SkillManager
 from .store import Store
@@ -202,10 +202,9 @@ def doctor(root: Path) -> dict:
 
 
 def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
-    root = engine.store.root
-    all_pending = pending_transcript_events(root)
-    pending_ids = {event["event_id"] for event in pending_transcript_events(root, respect_backoff=True)}
-    pending = [event for event in all_pending if event["event_id"] in pending_ids]
+    all_pending = engine.store.pending_transcripts()
+    now = time.time()
+    pending = [event for event in all_pending if event["retry_after"] <= now]
     failed = len(all_pending) - len(pending)
     lessons = engine.store.list_lessons()
     revisions = engine.store.list_revisions()
@@ -279,6 +278,80 @@ def notify_actions(root: Path, actions: list[dict], runner=subprocess.run) -> di
     return {"status": "sent", "actions": len(actionable)}
 
 
+def _select_pending_reviews(
+    store: Store, source: str, session_id: str | None, idle_seconds: int, max_reviews: int,
+) -> tuple[list[dict], list[dict]]:
+    now = time.time()
+    idle_events = []
+    for event in store.pending_transcripts():
+        payload = event["payload"]
+        if event["source"] != source and payload.get("source") != source:
+            continue
+        if session_id and payload.get("session_id") != session_id:
+            continue
+        source_file = payload.get("source_file")
+        if idle_seconds and source_file:
+            try:
+                if now - Path(source_file).stat().st_mtime < idle_seconds:
+                    continue
+            except OSError:
+                pass
+        idle_events.append(event)
+    ready = [event for event in idle_events if event["retry_after"] <= now]
+    return idle_events, ready[:max_reviews]
+
+
+def _review_pending(
+    engine: LearningEngine, events: list[dict], primary_adapter, fallback_adapters: list,
+    timeout: int, reviewer, unavailable_reviewers: dict[str, str],
+) -> tuple[list[dict], list[dict]]:
+    reviews = []
+    errors = []
+    for event in events:
+        used_reviewer = primary_adapter.name
+        attempts = []
+        try:
+            transcript = transcript_from_event(event)
+            recalls = engine.store.recalls_for_session(transcript.session_id)
+            review, used_reviewer, attempts = review_with_failover(
+                [primary_adapter, *fallback_adapters], transcript,
+                recalls=recalls, timeout=timeout, reviewer=reviewer, unavailable=unavailable_reviewers,
+            )
+            applied = engine.apply_review(
+                review, event["event_id"], transcript.source, transcript.cwd,
+            )
+            lesson = applied.get("lesson")
+            reviews.append({
+                "event_id": event["event_id"],
+                "episode_id": applied["episode"]["episode_id"],
+                "lesson_id": lesson["lesson_id"] if lesson else None,
+                "applications": len(applied.get("applications", [])),
+                "reviewer": used_reviewer,
+                "attempts": attempts,
+            })
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, (ValidationError, EvidenceError, KeyError)) and attempts:
+                attempts[-1] = {**attempts[-1], "status": "invalid", "error": str(error)}
+            errors.append({
+                "event_id": event["event_id"], "error": str(error),
+                "reviewer": getattr(error, "reviewer", used_reviewer),
+                "attempts": getattr(error, "attempts", attempts),
+            })
+            engine.store.mark_review_failure(event["event_id"], str(error), time.time() + 3600, utc_now())
+    return reviews, errors
+
+
+def _notify_next_actions(root: Path, next_result: dict, dry_run: bool, notifier) -> dict:
+    config_path = root / "setup.json"
+    enabled = config_path.is_file() and read_json(config_path).get("notifications", True)
+    if not enabled or dry_run:
+        return {"status": "disabled", "actions": 0}
+    try:
+        return notifier(root, next_result["actions"])
+    except (OSError, RuntimeError, ValueError) as error:
+        return {"status": "failed", "error": str(error)}
+
+
 def run_auto(
     engine: LearningEngine,
     manager: SkillManager,
@@ -297,66 +370,21 @@ def run_auto(
     workspace = workspace.resolve() if workspace else None
     results = []
     unavailable_reviewers: dict[str, str] = {}
+    fallbacks = fallback_adapters or []
     with auto_lock(engine.store.root):
         for name, adapter in adapters.items():
             synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
-            all_pending = []
-            for event in pending_transcript_events(engine.store.root):
-                if not (event.get("source") == name or event.get("payload", {}).get("source") == name):
-                    continue
-                if session_id and event.get("payload", {}).get("session_id") != session_id:
-                    continue
-                source_file = event.get("payload", {}).get("source_file")
-                if idle_seconds and source_file:
-                    try:
-                        if time.time() - Path(source_file).stat().st_mtime < idle_seconds:
-                            continue
-                    except OSError:
-                        pass
-                all_pending.append(event)
-            pending_ids = {
-                event["event_id"] for event in pending_transcript_events(engine.store.root, respect_backoff=True)
-            }
-            pending = [event for event in all_pending if event["event_id"] in pending_ids][:max_reviews]
-            reviews = []
-            errors = []
-            if not dry_run:
-                for event in pending:
-                    used_reviewer = (review_adapter or adapter).name
-                    attempts = []
-                    try:
-                        transcript = transcript_from_event(event)
-                        recalls = engine.store.recalls_for_session(transcript.session_id)
-                        review, used_reviewer, attempts = review_with_failover(
-                            [review_adapter or adapter, *(fallback_adapters or [])], transcript,
-                            recalls=recalls, timeout=timeout, reviewer=reviewer, unavailable=unavailable_reviewers,
-                        )
-                        applied = apply_review(
-                            engine, review, event["event_id"], transcript.source, transcript.cwd
-                        )
-                        reviews.append({
-                            "event_id": event["event_id"],
-                            "episode_id": applied["episode"]["episode_id"],
-                            "lesson_id": applied.get("lesson", {}).get("lesson_id") if applied.get("lesson") else None,
-                            "applications": len(applied.get("applications", [])),
-                            "reviewer": used_reviewer,
-                            "attempts": attempts,
-                        })
-                    except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
-                        if isinstance(error, (ValidationError, EvidenceError, KeyError)) and attempts:
-                            attempts[-1] = {**attempts[-1], "status": "invalid", "error": str(error)}
-                        errors.append({
-                            "event_id": event["event_id"], "error": str(error),
-                            "reviewer": getattr(error, "reviewer", used_reviewer),
-                            "attempts": getattr(error, "attempts", attempts),
-                        })
-                        engine.store.mark_review_failure(
-                            event["event_id"], str(error), time.time() + 3600, utc_now(),
-                        )
+            all_pending, pending = _select_pending_reviews(
+                engine.store, name, session_id, idle_seconds, max_reviews,
+            )
+            primary = review_adapter or adapter
+            reviews, errors = ([], []) if dry_run else _review_pending(
+                engine, pending, primary, fallbacks, timeout, reviewer, unavailable_reviewers,
+            )
             results.append({
                 "source": name,
-                "reviewer": review_adapter.name if review_adapter else adapter.name,
-                "fallback_reviewers": list(dict.fromkeys(item.name for item in fallback_adapters or [])),
+                "reviewer": primary.name,
+                "fallback_reviewers": list(dict.fromkeys(item.name for item in fallbacks)),
                 "synced": len(synced),
                 "pending": len(pending),
                 "backoff": len(all_pending) - len(pending),
@@ -366,16 +394,7 @@ def run_auto(
             })
         curated = manager.curate()
         next_result = next_actions(engine, manager)
-        notification = {"status": "disabled", "actions": 0}
-        config_path = engine.store.root / "setup.json"
-        notifications_enabled = (
-            config_path.is_file() and read_json(config_path).get("notifications", True)
-        )
-        if notifications_enabled and not dry_run:
-            try:
-                notification = notifier(engine.store.root, next_result["actions"])
-            except (OSError, RuntimeError, ValueError) as error:
-                notification = {"status": "failed", "error": str(error)}
+        notification = _notify_next_actions(engine.store.root, next_result, dry_run, notifier)
     return {
         "dry_run": dry_run,
         "workspace": str(workspace) if workspace else None,

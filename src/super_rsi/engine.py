@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,49 @@ def mutation(method):
 def lesson_fingerprint(statement: str, scope: dict[str, Any]) -> str:
     normalized = re.sub(r"\s+", " ", statement.strip().lower())
     return "lesson_" + content_hash(normalized + canonical_json(scope))[:20]
+
+
+@dataclass
+class ValidatedApplication:
+    lesson_id: str
+    recall_id: str
+    result: str
+    observation: dict[str, Any]
+
+
+@dataclass
+class PreparedReview:
+    episode: dict[str, Any]
+    candidate: dict[str, Any] | None
+    lesson_id: str | None
+    applications: list[ValidatedApplication]
+
+
+def calculate_lesson_status(lesson: dict[str, Any], evidence: list[dict[str, Any]]) -> str:
+    """Require independent external support, prospective reuse, and no open harm."""
+    if lesson["status"] == "archived":
+        return "archived"
+    supporting_sessions = set()
+    prospective_help = False
+    unresolved_harm = False
+    for item in evidence:
+        if item["outcome_source"] not in EXTERNAL_SOURCES:
+            continue
+        if item["result"] in {"observed", "helped"}:
+            supporting_sessions.add(item["episode_session_id"])
+        if item["result"] == "harmed" and not item["resolved"]:
+            unresolved_harm = True
+        recalled_at = item["recall_created_at"]
+        if (
+            item["result"] == "helped"
+            and item.get("recall_id")
+            and recalled_at is not None
+            and lesson["created_at"] <= recalled_at <= item["episode_created_at"]
+        ):
+            prospective_help = True
+    if len(supporting_sessions) >= 2 and prospective_help and not unresolved_harm:
+        return "stable"
+    return "provisional"
 
 
 class LearningEngine:
@@ -96,6 +140,24 @@ class LearningEngine:
             existing = self.store.get_episode_by_source(review_event_id)
             if existing:
                 return self._review_result(existing, review, True)
+        prepared = self._prepare_review(review, review_event_id, harness, project)
+        with self.store.transaction():
+            if review_event_id:
+                existing = self.store.get_episode_by_source(review_event_id)
+                if existing:
+                    return self._review_result(existing, review, True)
+            self._commit_review(prepared, review_event_id)
+        episode = self.store.get_episode(prepared.episode["episode_id"])
+        return self._review_result(episode, review)
+
+    def _prepare_review(
+        self,
+        review: dict[str, Any],
+        review_event_id: str | None,
+        harness: str,
+        project: str,
+    ) -> PreparedReview:
+        """Validate untrusted input and resolve references without writing records."""
         if review_event_id:
             transcript = self.store.get_transcript(review_event_id)
             expected_session = transcript["payload"].get("session_id")
@@ -166,59 +228,62 @@ class LearningEngine:
                 raise ValidationError(f"invalid application result: {application.get('result')!r}")
             observation = self._observation_at(application, observations)
             recall = self._matching_recall(recalls, application, task_id)
-            applications.append((application, lesson, observation, recall))
-        with self.store.transaction():
-            if review_event_id:
-                existing = self.store.get_episode_by_source(review_event_id)
-                if existing:
-                    return self._review_result(existing, review, True)
-            self.store.insert_episode(episode)
-            touched = set()
-            lesson = None
-            if candidate:
-                lesson = self.store.get_lesson(lesson_id) if self.store.lesson_exists(lesson_id) else None
-                if lesson is None:
-                    lesson = {
-                        "schema_version": 1,
-                        "lesson_id": lesson_id,
-                        "statement": candidate["statement"].strip(),
-                        "scope": candidate["scope"],
-                        "status": "provisional",
-                        "required_capabilities": candidate.get("required_capabilities", []),
-                        "privacy_scope": "project",
-                        "project": project,
-                        "created_at": episode["created_at"],
-                        "updated_at": episode["created_at"],
-                    }
-                    self.store.create_lesson(lesson)
-                source, summary = self._lesson_observation(candidate, observations)
-                self.store.add_evidence({
-                    "evidence_id": new_id("evidence"),
+            applications.append(ValidatedApplication(
+                lesson_id=lesson["lesson_id"],
+                recall_id=recall["recall_id"],
+                result=application["result"],
+                observation=observation,
+            ))
+        return PreparedReview(episode, candidate, lesson_id, applications)
+
+    def _commit_review(self, prepared: PreparedReview, review_event_id: str | None) -> None:
+        """Persist the complete review inside the caller's transaction."""
+        episode = prepared.episode
+        candidate = prepared.candidate
+        lesson_id = prepared.lesson_id
+        self.store.insert_episode(episode)
+        touched = set()
+        if candidate:
+            if not self.store.lesson_exists(lesson_id):
+                self.store.create_lesson({
+                    "schema_version": 1,
                     "lesson_id": lesson_id,
-                    "episode_id": episode["episode_id"],
-                    "result": "observed",
-                    "outcome_source": source,
-                    "observation_summary": summary,
+                    "statement": candidate["statement"].strip(),
+                    "scope": candidate["scope"],
+                    "status": "provisional",
+                    "required_capabilities": candidate.get("required_capabilities", []),
+                    "privacy_scope": "project",
+                    "project": episode["project"],
                     "created_at": episode["created_at"],
+                    "updated_at": episode["created_at"],
                 })
-                touched.add(lesson_id)
-            for application, applied_lesson, observation, recall in applications:
-                self.store.add_evidence({
-                    "evidence_id": new_id("evidence"),
-                    "lesson_id": applied_lesson["lesson_id"],
-                    "episode_id": episode["episode_id"],
-                    "recall_id": recall["recall_id"],
-                    "result": application["result"],
-                    "outcome_source": observation["source"],
-                    "observation_summary": observation["summary"],
-                    "created_at": episode["created_at"],
-                })
-                touched.add(applied_lesson["lesson_id"])
-            for touched_id in touched:
-                self._refresh_status(touched_id)
-            if review_event_id:
-                self.store.mark_reviewed(review_event_id, episode["created_at"])
-        return self._review_result(self.store.get_episode(episode["episode_id"]), review)
+            source, summary = self._lesson_observation(candidate, episode["observations"])
+            self.store.add_evidence({
+                "evidence_id": new_id("evidence"),
+                "lesson_id": lesson_id,
+                "episode_id": episode["episode_id"],
+                "result": "observed",
+                "outcome_source": source,
+                "observation_summary": summary,
+                "created_at": episode["created_at"],
+            })
+            touched.add(lesson_id)
+        for application in prepared.applications:
+            self.store.add_evidence({
+                "evidence_id": new_id("evidence"),
+                "lesson_id": application.lesson_id,
+                "episode_id": episode["episode_id"],
+                "recall_id": application.recall_id,
+                "result": application.result,
+                "outcome_source": application.observation["source"],
+                "observation_summary": application.observation["summary"],
+                "created_at": episode["created_at"],
+            })
+            touched.add(application.lesson_id)
+        for touched_id in touched:
+            self._refresh_status(touched_id)
+        if review_event_id:
+            self.store.mark_reviewed(review_event_id, episode["created_at"])
 
     @staticmethod
     def _observation_at(record, observations, required: bool = True) -> dict[str, Any] | None:
@@ -266,26 +331,8 @@ class LearningEngine:
         lesson = self.store.get_lesson(lesson_id)
         if lesson["status"] == "archived":
             return
-        evidence = self.store.evidence_for_lesson(lesson_id)
-        sessions = set()
-        prospective_help = False
-        unresolved = False
-        for item in evidence:
-            episode = self.store.get_episode(item["episode_id"])
-            external = item["outcome_source"] in EXTERNAL_SOURCES
-            if external and item["result"] in {"observed", "helped"}:
-                sessions.add(episode["session_id"])
-            if external and item["result"] == "harmed" and not item["resolved"]:
-                unresolved = True
-            if not external or item["result"] != "helped" or not item.get("recall_id"):
-                continue
-            recalls = [
-                recall for recall in self.store.recalls_for_session(episode["session_id"])
-                if recall["recall_id"] == item["recall_id"]
-            ]
-            if recalls and lesson["created_at"] <= recalls[0]["created_at"] <= episode["created_at"]:
-                prospective_help = True
-        lesson["status"] = "stable" if len(sessions) >= 2 and prospective_help and not unresolved else "provisional"
+        evidence = self.store.evidence_for_status(lesson_id)
+        lesson["status"] = calculate_lesson_status(lesson, evidence)
         lesson["updated_at"] = utc_now()
         self.store.save_lesson(lesson)
 

@@ -23,6 +23,40 @@ def transcript_event(event_id="event_1", offset=0):
 
 
 class StoreTest(unittest.TestCase):
+    def test_skill_update_preserves_other_rows_and_skips_unchanged_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            store.update_skill("first", {"current_revision": "revision-a", "locked": True})
+            store.update_skill("second", {"current_revision": "revision-b"})
+            with store.transaction() as connection:
+                updated = store.update_skill("first", {"pinned": True})
+                writes = connection.total_changes
+                self.assertEqual(store.update_skill("first", {"pinned": True}), updated)
+                self.assertEqual(connection.total_changes, writes)
+            records = store.registry()["skills"]
+            self.assertTrue(records["first"]["locked"])
+            self.assertTrue(records["first"]["pinned"])
+            self.assertEqual(records["second"]["current_revision"], "revision-b")
+
+    def test_export_update_preserves_other_rows_and_skips_unchanged_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            record = {
+                "harness": "codex", "skill_name": "testing", "revision_id": "revision-a",
+                "package_hash": "hash-a", "destination": "/native/testing",
+                "destination_hash": "hash-a", "state": "active", "exported_at": "2026-01-01T00:00:00Z",
+            }
+            store.save_export("codex:testing", record)
+            store.save_export("kimi:testing", {**record, "harness": "kimi"})
+            updated = {**record, "state": "archived"}
+            with store.transaction() as connection:
+                store.save_export("codex:testing", updated)
+                writes = connection.total_changes
+                store.save_export("codex:testing", updated)
+                self.assertEqual(connection.total_changes, writes)
+            self.assertEqual(store.exports()["codex:testing"], updated)
+            self.assertEqual(store.exports()["kimi:testing"]["state"], "active")
+
     def test_transcript_and_cursor_commit_atomically_and_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))

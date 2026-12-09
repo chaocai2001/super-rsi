@@ -158,15 +158,10 @@ class Store:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         existing = getattr(self._local, "connection", None)
         if existing is not None:
-            self._local.depth += 1
-            try:
-                yield existing
-            finally:
-                self._local.depth -= 1
+            yield existing
             return
         connection = self._connect()
         self._local.connection = connection
-        self._local.depth = 1
         try:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
@@ -177,7 +172,6 @@ class Store:
         finally:
             connection.close()
             self._local.connection = None
-            self._local.depth = 0
 
     locked = transaction
 
@@ -433,6 +427,21 @@ class Store:
             ).fetchall()
         return [self._decode(row) for row in rows]
 
+    def evidence_for_status(self, lesson_id: str) -> list[dict[str, Any]]:
+        """Load external-evidence context in one consistent database read."""
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT evidence.*, episodes.session_id AS episode_session_id, "
+                "episodes.project AS episode_project, episodes.created_at AS episode_created_at, "
+                "recalls.created_at AS recall_created_at "
+                "FROM evidence JOIN episodes ON episodes.episode_id = evidence.episode_id "
+                "LEFT JOIN recalls ON recalls.recall_id = evidence.recall_id "
+                "AND recalls.session_id = episodes.session_id "
+                "WHERE evidence.lesson_id = ? ORDER BY evidence.created_at, evidence.evidence_id",
+                (lesson_id,),
+            ).fetchall()
+        return [self._decode(row) for row in rows]
+
     def evidence_for_episode(self, episode_id: str) -> list[dict[str, Any]]:
         with self.read() as connection:
             rows = connection.execute(
@@ -501,6 +510,37 @@ class Store:
             rows = connection.execute("SELECT * FROM skill_registry ORDER BY skill_name").fetchall()
         return {"skills": {row["skill_name"]: self._decode(row) for row in rows}}
 
+    def update_skill(self, skill_name: str, changes: dict[str, Any]) -> dict[str, Any]:
+        defaults = {
+            "current_revision": None,
+            "package_hash": None,
+            "agent_created": False,
+            "state": "active",
+            "published_at": None,
+            "last_used_at": None,
+            "locked": False,
+            "pinned": False,
+            "archived_at": None,
+        }
+        unknown = set(changes) - set(defaults)
+        if unknown:
+            raise ValueError(f"unknown skill fields: {sorted(unknown)}")
+        with self.transaction() as connection:
+            row = self._one(connection, "SELECT * FROM skill_registry WHERE skill_name = ?", (skill_name,))
+            current = self._decode(row) if row else {"skill_name": skill_name, **defaults}
+            record = {**current, **changes}
+            if row is not None and record == current:
+                return record
+            columns = tuple(defaults)
+            assignments = ", ".join(f"{column} = excluded.{column}" for column in columns)
+            connection.execute(
+                f"INSERT INTO skill_registry(skill_name, {', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in range(len(columns) + 1))}) "
+                f"ON CONFLICT(skill_name) DO UPDATE SET {assignments}",
+                (skill_name, *(record[column] for column in columns)),
+            )
+            return record
+
     def write_registry(self, registry: dict[str, Any]) -> None:
         with self.transaction() as connection:
             connection.execute("DELETE FROM skill_registry")
@@ -524,6 +564,23 @@ class Store:
             record = dict(row)
             result[record.pop("export_key")] = record
         return result
+
+    def save_export(self, export_key: str, record: dict[str, Any]) -> None:
+        columns = (
+            "harness", "skill_name", "revision_id", "package_hash", "destination",
+            "destination_hash", "state", "exported_at",
+        )
+        with self.transaction() as connection:
+            row = self._one(connection, "SELECT * FROM exports WHERE export_key = ?", (export_key,))
+            if row is not None and all(row[column] == record[column] for column in columns):
+                return
+            assignments = ", ".join(f"{column} = excluded.{column}" for column in columns)
+            connection.execute(
+                f"INSERT INTO exports(export_key, {', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in range(len(columns) + 1))}) "
+                f"ON CONFLICT(export_key) DO UPDATE SET {assignments}",
+                (export_key, *(record[column] for column in columns)),
+            )
 
     def write_exports(self, exports: dict[str, Any]) -> None:
         with self.transaction() as connection:
