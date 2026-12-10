@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .database_upgrade import initialize_database
 from .util import canonical_json, read_json
 
 SCHEMA = """
@@ -33,21 +34,6 @@ CREATE TABLE IF NOT EXISTS cursors (
     offset INTEGER NOT NULL,
     session_id TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS episodes (
-    episode_id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    harness TEXT NOT NULL,
-    project TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    surprise TEXT NOT NULL,
-    causal_hypothesis TEXT NOT NULL,
-    alternative_explanations TEXT NOT NULL,
-    observations TEXT NOT NULL,
-    source_event_id TEXT UNIQUE,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS episodes_session ON episodes(session_id);
 CREATE TABLE IF NOT EXISTS lessons (
     lesson_id TEXT PRIMARY KEY,
     statement TEXT NOT NULL,
@@ -58,34 +44,40 @@ CREATE TABLE IF NOT EXISTS lessons (
     project TEXT,
     source_lesson_id TEXT,
     public_approved_by TEXT,
+    replaces_lesson_id TEXT REFERENCES lessons(lesson_id),
+    repair_attempts INTEGER NOT NULL DEFAULT 0,
+    repair_after REAL NOT NULL DEFAULT 0,
+    repair_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lessons_recall ON lessons(status, privacy_scope, project);
-CREATE TABLE IF NOT EXISTS recalls (
-    recall_id TEXT PRIMARY KEY,
+CREATE UNIQUE INDEX IF NOT EXISTS lessons_replacement ON lessons(replaces_lesson_id)
+WHERE replaces_lesson_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS usage_records (
+    usage_id TEXT PRIMARY KEY,
+    lesson_id TEXT NOT NULL REFERENCES lessons(lesson_id) ON DELETE CASCADE,
     task_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     harness TEXT NOT NULL,
     project TEXT NOT NULL,
-    query TEXT NOT NULL,
-    lesson_ids TEXT NOT NULL,
+    result TEXT NOT NULL,
+    outcome_source TEXT NOT NULL DEFAULT 'unknown',
+    observation_summary TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    recalled_at TEXT,
+    reviewed_at TEXT,
+    review_id TEXT,
+    source_event_id TEXT,
+    recall_id TEXT,
+    resolved INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS recalls_session ON recalls(session_id, created_at);
-CREATE TABLE IF NOT EXISTS evidence (
-    evidence_id TEXT PRIMARY KEY,
-    lesson_id TEXT NOT NULL REFERENCES lessons(lesson_id) ON DELETE CASCADE,
-    episode_id TEXT NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE,
-    recall_id TEXT NOT NULL DEFAULT '',
-    result TEXT NOT NULL,
-    outcome_source TEXT NOT NULL,
-    observation_summary TEXT NOT NULL,
-    resolved INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    UNIQUE(lesson_id, episode_id, recall_id)
-);
-CREATE INDEX IF NOT EXISTS evidence_lesson ON evidence(lesson_id, result, outcome_source);
+CREATE INDEX IF NOT EXISTS usage_lesson ON usage_records(lesson_id, created_at, usage_id);
+CREATE INDEX IF NOT EXISTS usage_session ON usage_records(session_id, result, created_at, usage_id);
+CREATE UNIQUE INDEX IF NOT EXISTS usage_review ON usage_records(
+    lesson_id, review_id, COALESCE(recall_id, '')
+) WHERE review_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS revisions (
     revision_id TEXT PRIMARY KEY,
     skill_name TEXT NOT NULL,
@@ -144,7 +136,7 @@ class Store:
         self.path = root / "state.db"
         self._local = threading.local()
         with closing(self._connect()) as connection:
-            connection.executescript(SCHEMA)
+            initialize_database(connection, self.path, SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
@@ -297,43 +289,13 @@ class Store:
         with self.read() as connection:
             return connection.execute("SELECT COUNT(*) FROM transcripts").fetchone()[0]
 
-    def insert_episode(self, record: dict[str, Any]) -> None:
-        with self.transaction() as connection:
-            connection.execute(
-                "INSERT INTO episodes(episode_id, task_id, session_id, harness, project, outcome, surprise, "
-                "causal_hypothesis, alternative_explanations, observations, source_event_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    record["episode_id"], record["task_id"], record["session_id"], record["harness"],
-                    record["project"], record["outcome"], record.get("surprise", ""),
-                    record.get("causal_hypothesis", ""), canonical_json(record.get("alternative_explanations", [])),
-                    canonical_json(record["observations"]), record.get("source_event_id"), record["created_at"],
-                ),
-            )
-
-    def get_episode(self, episode_id: str) -> dict[str, Any]:
-        with self.read() as connection:
-            row = self._one(connection, "SELECT * FROM episodes WHERE episode_id = ?", (episode_id,))
-        if row is None:
-            raise KeyError(f"episode not found: {episode_id}")
-        return self._decode(row, ("alternative_explanations", "observations"))
-
-    def get_episode_by_source(self, source_event_id: str) -> dict[str, Any] | None:
-        with self.read() as connection:
-            row = self._one(connection, "SELECT * FROM episodes WHERE source_event_id = ?", (source_event_id,))
-        return self._decode(row, ("alternative_explanations", "observations"))
-
-    def list_episodes(self) -> list[dict[str, Any]]:
-        with self.read() as connection:
-            rows = connection.execute("SELECT * FROM episodes ORDER BY created_at, episode_id").fetchall()
-        return [self._decode(row, ("alternative_explanations", "observations")) for row in rows]
-
     def create_lesson(self, record: dict[str, Any]) -> bool:
         with self.transaction() as connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO lessons(lesson_id, statement, scope, status, required_capabilities, "
-                "privacy_scope, project, source_lesson_id, public_approved_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "privacy_scope, project, source_lesson_id, public_approved_by, replaces_lesson_id, "
+                "repair_attempts, repair_after, repair_error, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 self._lesson_parameters(record),
             )
             return bool(cursor.rowcount)
@@ -342,12 +304,15 @@ class Store:
         with self.transaction() as connection:
             connection.execute(
                 "INSERT INTO lessons(lesson_id, statement, scope, status, required_capabilities, privacy_scope, "
-                "project, source_lesson_id, public_approved_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "project, source_lesson_id, public_approved_by, replaces_lesson_id, repair_attempts, "
+                "repair_after, repair_error, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(lesson_id) DO UPDATE SET statement = excluded.statement, scope = excluded.scope, "
                 "status = excluded.status, required_capabilities = excluded.required_capabilities, "
                 "privacy_scope = excluded.privacy_scope, project = excluded.project, "
                 "source_lesson_id = excluded.source_lesson_id, public_approved_by = excluded.public_approved_by, "
+                "replaces_lesson_id = excluded.replaces_lesson_id, repair_attempts = excluded.repair_attempts, "
+                "repair_after = excluded.repair_after, repair_error = excluded.repair_error, "
                 "updated_at = excluded.updated_at",
                 self._lesson_parameters(record),
             )
@@ -358,6 +323,8 @@ class Store:
             record["lesson_id"], record["statement"], canonical_json(record["scope"]), record["status"],
             canonical_json(record.get("required_capabilities", [])), record.get("privacy_scope", "project"),
             record.get("project"), record.get("source_lesson_id"), record.get("public_approved_by"),
+            record.get("replaces_lesson_id"), record.get("repair_attempts", 0),
+            record.get("repair_after", 0), record.get("repair_error"),
             record["created_at"], record.get("updated_at", record["created_at"]),
         )
 
@@ -398,76 +365,65 @@ class Store:
             rows = connection.execute(query, parameters).fetchall()
         return [self._decode(row, ("scope", "required_capabilities")) for row in rows]
 
-    def insert_recall(self, record: dict[str, Any]) -> None:
-        with self.transaction() as connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO recalls(recall_id, task_id, session_id, harness, project, query, "
-                "lesson_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    record["recall_id"], record["task_id"], record["session_id"], record["harness"],
-                    record["project"], record["query"], canonical_json(record["lesson_ids"]), record["created_at"],
-                ),
-            )
-
-    def recalls_for_session(self, session_id: str) -> list[dict[str, Any]]:
-        with self.read() as connection:
-            rows = connection.execute(
-                "SELECT * FROM recalls WHERE session_id = ? ORDER BY created_at, recall_id", (session_id,)
-            ).fetchall()
-        return [self._decode(row, ("lesson_ids",)) for row in rows]
-
-    def add_evidence(self, record: dict[str, Any]) -> bool:
+    def add_usage(self, record: dict[str, Any]) -> bool:
+        columns = (
+            "usage_id", "lesson_id", "task_id", "session_id", "harness", "project", "result",
+            "outcome_source", "observation_summary", "query", "recalled_at", "reviewed_at",
+            "review_id", "source_event_id", "recall_id", "resolved", "created_at",
+        )
+        values = (
+            record["usage_id"], record["lesson_id"], record["task_id"], record["session_id"],
+            record["harness"], record["project"], record["result"],
+            record.get("outcome_source", "unknown"), record.get("observation_summary", ""),
+            record.get("query", ""), record.get("recalled_at"), record.get("reviewed_at"),
+            record.get("review_id"), record.get("source_event_id"), record.get("recall_id"),
+            int(record.get("resolved", False)), record["created_at"],
+        )
         with self.transaction() as connection:
             cursor = connection.execute(
-                "INSERT OR IGNORE INTO evidence(evidence_id, lesson_id, episode_id, recall_id, result, "
-                "outcome_source, observation_summary, resolved, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    record["evidence_id"], record["lesson_id"], record["episode_id"], record.get("recall_id", ""),
-                    record["result"], record["outcome_source"], record.get("observation_summary", ""),
-                    int(record.get("resolved", False)), record["created_at"],
-                ),
+                f"INSERT OR IGNORE INTO usage_records({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})", values,
             )
             return bool(cursor.rowcount)
 
-    def evidence_for_lesson(self, lesson_id: str) -> list[dict[str, Any]]:
+    def get_usage(self, usage_id: str) -> dict[str, Any]:
         with self.read() as connection:
-            rows = connection.execute(
-                "SELECT * FROM evidence WHERE lesson_id = ? ORDER BY created_at, evidence_id", (lesson_id,)
-            ).fetchall()
-        return [self._decode(row) for row in rows]
+            row = self._one(connection, "SELECT * FROM usage_records WHERE usage_id = ?", (usage_id,))
+        if row is None:
+            raise KeyError(f"usage record not found: {usage_id}")
+        return self._decode(row)
 
-    def evidence_for_status(self, lesson_id: str) -> list[dict[str, Any]]:
-        """Load external-evidence context in one consistent database read."""
+    def usage_for_lesson(self, lesson_id: str) -> list[dict[str, Any]]:
         with self.read() as connection:
             rows = connection.execute(
-                "SELECT evidence.*, episodes.session_id AS episode_session_id, "
-                "episodes.project AS episode_project, episodes.created_at AS episode_created_at, "
-                "recalls.created_at AS recall_created_at "
-                "FROM evidence JOIN episodes ON episodes.episode_id = evidence.episode_id "
-                "LEFT JOIN recalls ON recalls.recall_id = evidence.recall_id "
-                "AND recalls.session_id = episodes.session_id "
-                "WHERE evidence.lesson_id = ? ORDER BY evidence.created_at, evidence.evidence_id",
+                "SELECT * FROM usage_records WHERE lesson_id = ? ORDER BY created_at, usage_id",
                 (lesson_id,),
             ).fetchall()
         return [self._decode(row) for row in rows]
 
-    def evidence_for_episode(self, episode_id: str) -> list[dict[str, Any]]:
+    def usage_for_session(
+        self, session_id: str, *, recalled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM usage_records WHERE session_id = ?"
+        if recalled_only:
+            query += " AND result = 'recalled'"
+        query += " ORDER BY created_at, usage_id"
+        with self.read() as connection:
+            rows = connection.execute(query, (session_id,)).fetchall()
+        return [self._decode(row) for row in rows]
+
+    def usage_for_review(self, review_id: str) -> list[dict[str, Any]]:
         with self.read() as connection:
             rows = connection.execute(
-                "SELECT * FROM evidence WHERE episode_id = ? ORDER BY created_at, evidence_id", (episode_id,)
+                "SELECT * FROM usage_records WHERE review_id = ? ORDER BY created_at, usage_id",
+                (review_id,),
             ).fetchall()
         return [self._decode(row) for row in rows]
 
-    def list_evidence(self) -> list[dict[str, Any]]:
+    def list_usage(self) -> list[dict[str, Any]]:
         with self.read() as connection:
-            rows = connection.execute("SELECT * FROM evidence ORDER BY created_at, evidence_id").fetchall()
+            rows = connection.execute("SELECT * FROM usage_records ORDER BY created_at, usage_id").fetchall()
         return [self._decode(row) for row in rows]
-
-    def resolve_counterexamples(self, lesson_id: str) -> None:
-        with self.transaction() as connection:
-            connection.execute(
-                "UPDATE evidence SET resolved = 1 WHERE lesson_id = ? AND result = 'harmed'", (lesson_id,)
-            )
 
     def save_revision(self, record: dict[str, Any]) -> None:
         values = (

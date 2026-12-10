@@ -99,6 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--session-id", default="manual")
     command.add_argument("--harness", default="manual")
 
+    command = commands.add_parser("revise", help="Replace a rule with a fresh unverified version")
+    command.add_argument("lesson_id")
+    command.add_argument("--data", required=True)
+    command.add_argument("--project", help="Private project for a revised public rule")
+    command = commands.add_parser("archive-lesson", help="Stop recalling a rule while preserving its history")
+    command.add_argument("lesson_id")
+    command.add_argument("--reason")
     command = commands.add_parser("migrate", help="Import a legacy JSON home without changing it")
     command.add_argument("--from", dest="source_home", type=Path, required=True)
     command = commands.add_parser("draft")
@@ -200,6 +207,13 @@ def run(args: argparse.Namespace) -> Any:
             args.capability, args.limit, args.project, args.include_other_projects,
             task_id=args.task_id, session_id=args.session_id, harness=args.harness,
         )
+    if command == "revise":
+        result = engine.revise(args.lesson_id, json_data(args.data), project=args.project)
+        result["skill_stops"] = manager.disable_invalid_skills()
+        return result
+    if command == "archive-lesson":
+        lesson = engine.archive(args.lesson_id, args.reason)
+        return {"lesson": lesson, "skill_stops": manager.disable_invalid_skills()}
     if command == "draft":
         return manager.draft(args.lesson_id, args.skill_name)
     if command == "approve":
@@ -270,6 +284,18 @@ def print_human(command: str, result: dict[str, Any]) -> None:
             for error in source["errors"]:
                 chain = " -> ".join(item["reviewer"] for item in error["attempts"]) or error["reviewer"]
                 print(f"  {error['event_id']} (reviewer={chain}): {error['error']}")
+        repairs = result.get("repairs", {})
+        if repairs.get("attempted"):
+            print(
+                f"repairs: attempted={repairs['attempted']}, replaced={len(repairs['repaired'])}, "
+                f"archived={len(repairs['archived'])}, errors={len(repairs['errors'])}"
+            )
+            for repaired in repairs["repaired"]:
+                print(f"  replaced: {repaired['lesson_id']} -> {repaired['replacement_id']}")
+            for error in repairs["errors"]:
+                print(f"  repair failed ({error['lesson_id']}): {error['error']}")
+        for change in result.get("skill_stops", {}).get("changed", []):
+            print(f"skill stopped: {change['skill_name']}")
         print(f"status: {result['status']}")
         notification = result.get("notification", {})
         if notification.get("status") == "sent":

@@ -10,6 +10,8 @@ from unittest import mock
 from pathlib import Path
 
 from super_rsi.cli import build_parser, run
+from super_rsi.engine import LearningEngine
+from super_rsi.skills import SkillManager
 from super_rsi.store import Store
 
 
@@ -50,8 +52,7 @@ class CliEndToEndTest(unittest.TestCase):
                 f"#!{sys.executable}\n"
                 "import json,re,sys\n"
                 "session=re.search(r'# Session: ([^\\n]+)',sys.argv[-1]).group(1)\n"
-                "print(json.dumps({'task_id':'task-'+session,'session_id':session,'outcome':'success',"
-                "'observations':[{'source':'test','summary':'1 passed'}],'applications':[],'lesson':None}))\n"
+                "print(json.dumps({'task_id':'task-'+session,'session_id':session,'applications':[],'lesson':None}))\n"
             )
             failing.chmod(0o755)
             backup.chmod(0o755)
@@ -73,14 +74,17 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertTrue(all(item["reviewer"] == "kimi" for item in source["reviews"]))
             self.assertEqual(source["reviews"][0]["attempts"][0]["status"], "unavailable")
             self.assertEqual(source["reviews"][1]["attempts"][0]["status"], "skipped")
-            episodes = Store(home).list_episodes()
-            self.assertEqual(len(episodes), 2)
-            self.assertTrue(all(item["harness"] == "codex" and item["project"] == str(workspace.resolve()) for item in episodes))
+            store = Store(home)
+            transcripts = [store.get_transcript(item["event_id"]) for item in source["reviews"]]
+            self.assertEqual(len(transcripts), 2)
+            self.assertTrue(all(item["payload"]["source"] == "codex" and item["payload"]["cwd"] == str(workspace.resolve()) for item in transcripts))
+            self.assertTrue(all(item["reviewed_at"] for item in transcripts))
+            self.assertEqual(store.list_usage(), [])
 
             write_rollout(sessions / "session-c.jsonl", workspace, "session-c", "1 passed")
             completed = subprocess.run([*command, "--no-failover"], capture_output=True, text=True, env=environment)
             self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
-            self.assertEqual(len(Store(home).list_episodes()), 2)
+            self.assertEqual(Store(home).transcript_count() - len(Store(home).pending_transcripts()), 2)
             self.assertEqual(counter.read_text(), "xx")
             source = json.loads(completed.stdout)["sources"][0]
             self.assertEqual(source["reviewed"], 0)
@@ -104,9 +108,9 @@ class CliEndToEndTest(unittest.TestCase):
                 "import json,os,sys\n"
                 "prompt=sys.argv[-1]\n"
                 "if 'session-a' in prompt:\n"
-                " review={'task_id':'task-a','session_id':'session-a','outcome':'failure','surprise':'zero tests','causal_hypothesis':'collection not checked','observations':[{'source':'test','summary':'collected 0'}],'applications':[],'lesson':{'statement':'Inspect test collection','scope':{'when':'testing'},'required_capabilities':['test'],'observation_index':0}}\n"
+                " review={'task_id':'task-a','session_id':'session-a','applications':[],'lesson':{'statement':'Inspect test collection','scope':{'when':'testing'},'required_capabilities':['test'],'outcome_source':'test','observation_summary':'collected 0'}}\n"
                 "else:\n"
-                " review={'task_id':'task-b','session_id':'session-b','outcome':'success','observations':[{'source':'test','summary':'4 passed'}],'applications':[{'lesson_id':os.environ['LESSON_ID'],'observation_index':0,'result':'helped'}],'lesson':None}\n"
+                " review={'task_id':'task-b','session_id':'session-b','applications':[{'lesson_id':os.environ['LESSON_ID'],'result':'helped','outcome_source':'test','observation_summary':'4 passed'}],'lesson':None}\n"
                 "print(json.dumps(review))\n",
                 encoding="utf-8",
             )
@@ -138,14 +142,14 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertNotIn("evidence_for", recalled[0])
             lesson_id = recalled[0]["lesson_id"]
 
-            recalls = Store(home).recalls_for_session("session-b")
+            recalls = Store(home).usage_for_session("session-b", recalled_only=True)
             self.assertEqual(len(recalls), 1)
             self.assertEqual(recalls[0]["query"], "测试收集\ntest collection")
-            self.assertEqual(recalls[0]["lesson_ids"], [lesson_id])
+            self.assertEqual(recalls[0]["lesson_id"], lesson_id)
             self.assertEqual(call(
                 "recall", "--query", "test collection", "--capability", "test", "--project", str(workspace.resolve()),
             ), recalled)
-            self.assertEqual(len(Store(home).recalls_for_session("session-b")), 1)
+            self.assertEqual(len(Store(home).usage_for_session("session-b", recalled_only=True)), 1)
 
             write_rollout(sessions / "session-b.jsonl", workspace, "session-b", "4 passed")
             second = call(
@@ -169,6 +173,106 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertEqual(rollback["status"], "published")
             self.assertFalse((home / "skills" / "testing-verification").exists())
             self.assertNotIn("supermemory_ready", call("doctor", "--json"))
+
+    def test_auto_command_calls_repair_worker_and_replay_does_not_repeat_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = LearningEngine(root / "home")
+            original = engine.apply_review({
+                "task_id": "a", "session_id": "a", "applications": [],
+                "lesson": {"statement": "Always run tests", "scope": {"when": "testing"},
+                           "outcome_source": "test", "observation_summary": "1 passed"},
+            })["lesson"]
+            engine.recall("run tests", task_id="b", session_id="b")
+            engine.apply_review({
+                "task_id": "b", "session_id": "b", "lesson": None,
+                "applications": [{"lesson_id": original["lesson_id"], "result": "harmed",
+                                  "outcome_source": "test", "observation_summary": "tests explicitly disabled"}],
+            })
+            counter = root / "worker-attempts"
+            worker = root / "fake-repair-codex"
+            worker.write_text(
+                f"#!{sys.executable}\n"
+                "import json,os,sys\n"
+                "assert sys.argv[-1].startswith('super-rsi review repair')\n"
+                "with open(os.environ['REPAIR_COUNTER'],'a') as f:f.write('x')\n"
+                "print(json.dumps({'action':'replace','reason':'limit the scope','replacement':{'statement':'Run tests only when enabled','scope':{'when':'enabled tests'}}}))\n"
+            )
+            worker.chmod(0o755)
+            env = {**os.environ, "CODEX_BIN": str(worker), "REPAIR_COUNTER": str(counter)}
+            command = [sys.executable, "-m", "super_rsi.cli", "--home", str(root / "home"),
+                       "--codex-sessions", str(root / "logs"), "auto", "--source", "codex", "--json"]
+            completed = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            result = json.loads(completed.stdout)
+            self.assertEqual(result["repairs"]["attempted"], 1)
+            new_id = result["repairs"]["repaired"][0]["replacement_id"]
+            self.assertEqual(engine.store.get_lesson(original["lesson_id"])["status"], "archived")
+            self.assertEqual(engine.store.get_lesson(new_id)["status"], "provisional")
+            self.assertEqual(engine.store.get_lesson(new_id)["replaces_lesson_id"], original["lesson_id"])
+            again = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertEqual(json.loads(again.stdout)["repairs"]["attempted"], 0)
+            self.assertEqual(counter.read_text(), "x")
+
+    def test_manual_rule_commands_immediately_disable_managed_published_skill(self) -> None:
+        for operation in ("archive-lesson", "revise"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                engine = LearningEngine(root / "home")
+                lesson = engine.apply_review({
+                    "task_id": "a", "session_id": "a", "applications": [],
+                    "lesson": {"statement": "Run tests", "scope": {"when": "testing"},
+                               "outcome_source": "test", "observation_summary": "1 passed"},
+                })["lesson"]
+                engine.recall("Run tests", task_id="b", session_id="b")
+                engine.apply_review({
+                    "task_id": "b", "session_id": "b", "lesson": None,
+                    "applications": [{"lesson_id": lesson["lesson_id"], "result": "helped",
+                                      "outcome_source": "test", "observation_summary": "1 passed"}],
+                })
+                manager = SkillManager(root / "home", engine)
+                revision = manager.draft(lesson["lesson_id"], "testing")
+                manager.publish(revision["revision_id"], "test-human")
+                manager.export("testing", "codex", destination=root / "exports")
+                args = ["--home", str(root / "home"), operation, lesson["lesson_id"]]
+                if operation == "revise":
+                    args += ["--data", json.dumps({"statement": "Run enabled tests", "scope": {"when": "enabled tests"}})]
+                result = run(build_parser().parse_args(args))
+                self.assertTrue(result["skill_stops"]["changed"])
+                self.assertFalse((root / "home/skills/testing").exists())
+                self.assertFalse((root / "exports/testing").exists())
+                self.assertEqual(manager.store.registry()["skills"]["testing"]["state"], "disabled")
+                self.assertTrue((root / "home/archive").exists())
+
+    def test_revise_and_archive_lesson_are_real_cli_entrypoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = LearningEngine(root / "home")
+            original = engine.apply_review({
+                "task_id": "a", "session_id": "a", "applications": [],
+                "lesson": {"statement": "Always run tests", "scope": {"when": "testing"},
+                           "outcome_source": "test", "observation_summary": "1 passed"},
+            })["lesson"]
+            data = root / "replacement.json"
+            data.write_text(json.dumps({
+                "statement": "Run tests only when enabled", "scope": {"when": "projects with enabled tests"},
+                "required_capabilities": [],
+            }))
+            command = [sys.executable, "-m", "super_rsi.cli", "--home", str(root / "home")]
+            completed = subprocess.run([*command, "revise", original["lesson_id"], "--data", "@" + str(data)], capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            revised = json.loads(completed.stdout)
+            new_id = revised["lesson"]["lesson_id"]
+            self.assertEqual(revised["lesson"]["status"], "provisional")
+            self.assertEqual(revised["lesson"]["replaces_lesson_id"], original["lesson_id"])
+            self.assertEqual(engine.store.get_lesson(original["lesson_id"])["status"], "archived")
+            completed = subprocess.run([*command, "archive-lesson", new_id, "--reason", "explicit withdrawal"], capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            archived = json.loads(completed.stdout)
+            self.assertEqual(archived["lesson"]["status"], "archived")
+            self.assertEqual(engine.recall("tests"), [])
+            self.assertEqual(len(engine.store.list_lessons()), 2)
 
     def test_dry_run_commands_do_not_create_a_new_home(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

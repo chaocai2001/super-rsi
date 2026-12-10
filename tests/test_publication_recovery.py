@@ -121,6 +121,55 @@ class PublicationRecoveryTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "manual change")
         self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "publishing")
 
+    def test_disable_crashes_recover_after_intent_move_and_metadata_gap(self) -> None:
+        script = r'''
+import os,sys
+from pathlib import Path
+from super_rsi.engine import LearningEngine
+from super_rsi.skills import SkillManager
+root,phase=sys.argv[1:]
+manager=SkillManager(Path(root),LearningEngine(Path(root)))
+if phase == "intent":
+    manager._finish_disable=lambda *args: os._exit(73)
+elif phase == "move":
+    original=Path.rename
+    def rename(path,target):
+        result=original(path,target)
+        if path == manager.skills/"testing-verification": os._exit(73)
+        return result
+    Path.rename=rename
+elif phase == "metadata":
+    original=manager.store.update_skill
+    def update(name,changes):
+        if changes.get("state") == "disabled": os._exit(73)
+        return original(name,changes)
+    manager.store.update_skill=update
+manager.disable_invalid_skills()
+'''
+        for phase in ("intent", "move", "metadata"):
+            with self.subTest(phase=phase):
+                self.fixture.tearDown()
+                self.fixture.setUp()
+                self.root = self.fixture.root
+                self.manager = self.fixture.manager
+                self.manager.publish(self.fixture.propose()["revision_id"], "human")
+                self.fixture.engine.archive(self.fixture.lesson["lesson_id"])
+                process = subprocess.run(
+                    [sys.executable, "-c", script, str(self.root), phase],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(process.returncode, 73, process.stderr)
+                record = self.manager.store.registry()["skills"]["testing-verification"]
+                self.assertEqual(record["state"], "disabling")
+                snapshots = list((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md"))
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(snapshots[0].read_text(), fixtures.skill_content())
+                recovered = SkillManager(self.root, LearningEngine(self.root))
+                self.assertEqual(recovered.disable_invalid_skills()["attention"], [])
+                self.assertFalse((recovered.skills / "testing-verification").exists())
+                self.assertEqual(recovered.store.registry()["skills"]["testing-verification"]["state"], "disabled")
+                self.assertEqual(recovered.disable_invalid_skills(), {"changed": [], "attention": []})
+
     def test_skill_writes_wait_for_the_shared_file_lock(self) -> None:
         candidate = self.fixture.propose()
         marker = self.root / "ready"

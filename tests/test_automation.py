@@ -48,8 +48,8 @@ class AutomationTest(unittest.TestCase):
                 if adapter.name == "codex":
                     raise ReviewUnavailableError("HTTP 503")
                 return {
-                    "task_id": "task-a", "session_id": "wrong-session", "outcome": "success",
-                    "observations": [], "applications": [], "lesson": None,
+                    "task_id": "task-a", "session_id": "wrong-session",
+                    "applications": [], "lesson": None,
                 }
 
             result = run_auto(
@@ -59,7 +59,7 @@ class AutomationTest(unittest.TestCase):
             error = result["sources"][0]["errors"][0]
             self.assertEqual(error["reviewer"], "kimi")
             self.assertEqual([item["status"] for item in error["attempts"]], ["unavailable", "invalid"])
-            self.assertEqual(engine.store.list_episodes(), [])
+            self.assertEqual(engine.store.list_usage(), [])
 
     def test_identity_validation_failure_does_not_call_backup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -73,8 +73,8 @@ class AutomationTest(unittest.TestCase):
             def reviewer(adapter, transcript, recalls=None, timeout=None):
                 calls.append(adapter.name)
                 return {
-                    "task_id": "task-a", "session_id": "wrong-session", "outcome": "success",
-                    "observations": [], "applications": [], "lesson": None,
+                    "task_id": "task-a", "session_id": "wrong-session",
+                    "applications": [], "lesson": None,
                 }
 
             result = run_auto(
@@ -84,7 +84,7 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(calls, ["codex"])
             self.assertEqual(result["sources"][0]["reviewed"], 0)
             self.assertEqual(len(result["sources"][0]["errors"]), 1)
-            self.assertEqual(engine.store.list_episodes(), [])
+            self.assertEqual(engine.store.list_usage(), [])
 
     def test_codex_reviewer_reviews_kimi_logs_and_preserves_source_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -106,9 +106,11 @@ class AutomationTest(unittest.TestCase):
             def reviewer(adapter, transcript, recalls=None, timeout=None):
                 calls.append((adapter.name, transcript.source, transcript.session_id))
                 return {
-                    "task_id": "kimi-task", "session_id": transcript.session_id, "outcome": "success",
-                    "observations": [{"source": "test", "summary": "1 passed"}],
-                    "applications": [], "lesson": None,
+                    "task_id": "kimi-task", "session_id": transcript.session_id,
+                    "applications": [], "lesson": {
+                        "statement": "Check test collection", "scope": {"when": "testing"},
+                        "outcome_source": "test", "observation_summary": "1 passed",
+                    },
                 }
 
             result = run_auto(
@@ -118,10 +120,10 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(calls, [("codex", "kimi", "kimi-session")])
             self.assertEqual(result["sources"][0]["reviewed"], 1)
             self.assertTrue(all(item["reviewer"] == "codex" for item in result["sources"]))
-            episode = engine.store.list_episodes()[0]
-            self.assertEqual(episode["harness"], "kimi")
-            self.assertEqual(episode["project"], str(root / "project"))
-            self.assertEqual(episode["session_id"], "kimi-session")
+            usage = engine.store.list_usage()[0]
+            self.assertEqual(usage["harness"], "kimi")
+            self.assertEqual(usage["project"], str(root / "project"))
+            self.assertEqual(usage["session_id"], "kimi-session")
 
     def test_auto_sync_review_and_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -137,12 +139,14 @@ class AutomationTest(unittest.TestCase):
             os.utime(rollout, (old, old))
 
             def reviewer(adapter, transcript, recalls=None, timeout=None):
-                self.assertEqual(timeout, 600)
+                self.assertGreater(timeout, 599)
+                self.assertLessEqual(timeout, 600)
                 return {
                     "task_id": "task-auto", "session_id": transcript.session_id,
-                    "outcome": "success",
-                    "observations": [{"source": "test", "summary": "1 passed"}],
-                    "applications": [], "lesson": None,
+                    "applications": [], "lesson": {
+                        "statement": "Check test collection", "scope": {"when": "testing"},
+                        "outcome_source": "test", "observation_summary": "1 passed",
+                    },
                 }
 
             result = run_auto(
@@ -155,7 +159,8 @@ class AutomationTest(unittest.TestCase):
                 idle_seconds=0, reviewer=reviewer,
             )
             self.assertEqual(repeated["sources"][0]["reviewed"], 0)
-            self.assertEqual(len(engine.store.list_episodes()[0]["observations"]), 1)
+            self.assertEqual(len(engine.store.list_usage()), 1)
+            self.assertEqual(engine.store.list_usage()[0]["observation_summary"], "1 passed")
 
     def test_auto_learns_all_workspaces_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -171,16 +176,17 @@ class AutomationTest(unittest.TestCase):
             def reviewer(adapter, transcript, recalls=None, timeout=None):
                 return {
                     "task_id": f"task-{transcript.session_id}", "session_id": transcript.session_id,
-                    "outcome": "success",
-                    "observations": [{"source": "test", "summary": "passed"}],
-                    "applications": [], "lesson": None,
+                    "applications": [], "lesson": {
+                        "statement": "Check test collection", "scope": {"when": "testing"},
+                        "outcome_source": "test", "observation_summary": "passed",
+                    },
                 }
 
             result = run_auto(engine, manager, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
             self.assertEqual(result["sources"][0]["synced"], 2)
             self.assertEqual(result["sources"][0]["reviewed"], 2)
             self.assertEqual(
-                {episode["project"] for episode in engine.store.list_episodes()},
+                {usage["project"] for usage in engine.store.list_usage()},
                 {str((root / "project-a").resolve()), str((root / "project-b").resolve())},
             )
 
@@ -198,9 +204,10 @@ class AutomationTest(unittest.TestCase):
                 reviewed.append(transcript.session_id)
                 return {
                     "task_id": "task-ended", "session_id": transcript.session_id,
-                    "outcome": "success",
-                    "observations": [{"source": "test", "summary": "passed"}],
-                    "applications": [], "lesson": None,
+                    "applications": [], "lesson": {
+                        "statement": "Check test collection", "scope": {"when": "testing"},
+                        "outcome_source": "test", "observation_summary": "passed",
+                    },
                 }
 
             result = run_auto(
@@ -209,7 +216,7 @@ class AutomationTest(unittest.TestCase):
             )
             self.assertEqual(result["sources"][0]["synced"], 1)
             self.assertEqual(reviewed, ["session-ended"])
-            self.assertEqual(len(engine.store.list_episodes()), 1)
+            self.assertEqual(len(engine.store.list_usage()), 1)
 
     def test_failed_review_uses_backoff(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -419,8 +426,8 @@ class AutomationTest(unittest.TestCase):
             for index in range(8):
                 write_rollout(root / "sessions" / f"session-{index}.jsonl", root, f"session-{index}")
             reviewer = lambda adapter, transcript, **kwargs: {
-                "task_id": transcript.session_id, "session_id": transcript.session_id, "outcome": "success",
-                "observations": [], "applications": [], "lesson": None,
+                "task_id": transcript.session_id, "session_id": transcript.session_id,
+                "applications": [], "lesson": None,
             }
             result = run_auto(
                 engine, manager, {"codex": adapter}, None, idle_seconds=0,

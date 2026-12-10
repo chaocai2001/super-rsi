@@ -4,8 +4,7 @@ from typing import Any
 
 EXTERNAL_SOURCES = frozenset({"tool", "test", "user"})
 OUTCOME_SOURCES = EXTERNAL_SOURCES | {"self_assessment", "unknown"}
-OUTCOMES = frozenset({"success", "failure", "partial", "unknown"})
-LESSON_STATUSES = frozenset({"provisional", "stable", "archived"})
+LESSON_STATUSES = frozenset({"provisional", "stable", "quarantined", "archived"})
 APPLICATION_RESULTS = frozenset({"helped", "harmed", "no_effect", "unknown"})
 
 
@@ -24,27 +23,34 @@ def require_fields(record: dict[str, Any], fields: tuple[str, ...]) -> None:
 
 
 def require_enum(value: str, allowed: frozenset[str], field: str) -> None:
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         raise ValidationError(f"{field} must be one of {sorted(allowed)}, got {value!r}")
 
 
-def validate_observation(record: dict[str, Any]) -> None:
-    require_fields(record, ("source", "summary"))
-    require_enum(record["source"], OUTCOME_SOURCES, "source")
-
-
-def validate_episode(record: dict[str, Any]) -> None:
-    require_fields(record, ("episode_id", "task_id", "session_id", "outcome"))
-    require_enum(record["outcome"], OUTCOMES, "outcome")
-    if record.get("surprise") and not record.get("causal_hypothesis"):
-        raise ValidationError("a surprising episode requires causal_hypothesis")
+def validate_usage_outcome(record: dict[str, Any], required: bool = True) -> None:
+    if required:
+        require_fields(record, ("outcome_source", "observation_summary"))
+    require_enum(record.get("outcome_source", "unknown"), OUTCOME_SOURCES, "outcome_source")
+    summary = record.get("observation_summary", "")
+    if not isinstance(summary, str) or (required and not summary.strip()):
+        raise ValidationError("observation_summary must be a non-empty string")
+    if record.get("outcome_source", "unknown") in EXTERNAL_SOURCES and not summary.strip():
+        raise ValidationError("external support requires observation_summary")
 
 
 def validate_lesson(record: dict[str, Any]) -> None:
     require_fields(record, ("lesson_id", "statement", "scope", "status", "created_at"))
     require_enum(record["status"], LESSON_STATUSES, "status")
-    if not isinstance(record["scope"], dict) or not record["scope"].get("when"):
+    if not isinstance(record["statement"], str) or not record["statement"].strip():
+        raise ValidationError("statement must be a non-empty string")
+    if (
+        not isinstance(record["scope"], dict)
+        or not isinstance(record["scope"].get("when"), str)
+        or not record["scope"]["when"].strip()
+    ):
         raise ValidationError("scope must be an object with a non-empty 'when' field")
+    if "not_when" in record["scope"] and not isinstance(record["scope"]["not_when"], str):
+        raise ValidationError("scope.not_when must be a string")
 
 
 def validate_revision(record: dict[str, Any]) -> None:

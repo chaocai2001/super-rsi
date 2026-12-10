@@ -5,7 +5,7 @@ description: Use when starting a non-trivial task that may reuse agent experienc
 
 # Super-RSI learning protocol
 
-The default workflow is log-first: recall useful lessons, do the task normally, and let session review create new lessons. Do not create manual Prediction or Observation records.
+The default workflow is log-first: recall useful lessons, do the task normally, and let session review create new lessons. The business model consists only of Lesson (the reusable rule) and UsageRecord (its recall and validation history). Do not create manual Prediction, Episode, or Observation records.
 
 ## Before a non-trivial task
 
@@ -21,17 +21,21 @@ Provide 2–3 Chinese/English or synonymous query variants in one call using rep
 
 Results are deduplicated by Lesson, taking the highest score across query variants. `match_score` ranks lexical relevance, not confidence; check both `scope.when` and `scope.not_when` before applying a lesson.
 
-Supplying task and session context records one lightweight Recall for the final returned lessons, including when multiple query variants are supplied. This is the only prospective-reuse record required. Without those options, recall is a read-only query.
+Supplying task and session context records one `recalled` UsageRecord per final returned Lesson, deduplicated across query variants. No matching lessons means no usage records. Without task context, recall is a read-only query. Later reviews append result records referencing the actual recalled usage record; they do not overwrite recall history.
 
-Treat `provisional_hypothesis` results as uncertain and `verified_rule` results as externally supported. Do not force a lesson into the task when its scope does not apply. Declarative knowledge, preferences, and project conventions belong to other tools such as the super-memory Skill; Super-RSI does not call them.
+Treat `provisional_hypothesis` results as uncertain and `verified_rule` results as externally supported. Do not force a lesson into the task when its scope does not apply. Quarantined and archived lessons are excluded from default recall; do not bypass that exclusion. Declarative knowledge, preferences, and project conventions belong to other tools such as the super-memory Skill; Super-RSI does not call them.
 
 ## During and after the task
 
 Work normally and preserve concrete tool, test, or user results in the session. Do not declare improvement from self-assessment.
 
-Run `super-rsi auto` when the user asks to learn or digest sessions. It incrementally reads logs, skips active sessions, reviews completed work, updates evidence, and performs routine maintenance. SessionEnd hooks and the scheduler run the same path automatically.
+Run `super-rsi auto` when the user asks to learn or digest sessions. It incrementally reads logs, skips active sessions, reviews completed work, stores Lessons and flat UsageRecords, recalculates evidence-based status, quarantines harmful rules, attempts one bounded repair, archives persistently unhelpful rules, and stops managed Skill copies that reference inactive rules. SessionEnd hooks and the scheduler run the same path automatically.
 
 Run `super-rsi next` to see whether anything needs attention.
+
+An unresolved external `harmed` immediately quarantines a rule. Repair creates a new provisional Lesson linked by `replaces_lesson_id`; it does not transfer stable evidence or mark old counterexamples resolved. A repair has a shared 60-second primary/fallback budget, at most three failures with one-hour backoff, and at most three automatic replacement generations. Unknown or self-assessment results cannot trigger harm quarantine or no-effect archival.
+
+Use `super-rsi revise <lesson-id> --data @replacement.json` for an explicitly requested revision, or `super-rsi archive-lesson <lesson-id>` to stop an obsolete rule. These commands retain history. Protected or manually modified Skill copies require user handling; never override their locks or hashes. Newly stable replacement rules still need the ordinary Skill approval process.
 
 ## Optional publication
 

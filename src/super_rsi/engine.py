@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import time
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -13,9 +13,10 @@ from .schema import (
     EXTERNAL_SOURCES,
     EvidenceError,
     ValidationError,
-    validate_episode,
+    require_fields,
+    require_enum,
     validate_lesson,
-    validate_observation,
+    validate_usage_outcome,
 )
 from .store import Store
 from .util import canonical_json, content_hash, new_id, utc_now
@@ -37,58 +38,65 @@ def lesson_fingerprint(statement: str, scope: dict[str, Any], *, project: str | 
     return "lesson_" + content_hash(identity)[:20]
 
 
-@dataclass
-class ValidatedApplication:
-    lesson_id: str
-    recall_id: str
-    result: str
-    observation: dict[str, Any]
+def has_no_effect_streak(usages: list[dict[str, Any]]) -> bool:
+    """Require three independent, externally evaluated sessions without helpful results."""
+    evaluated = [
+        usage for usage in usages
+        if usage["outcome_source"] in EXTERNAL_SOURCES
+        and usage["result"] in {"helped", "harmed", "no_effect", "unknown"}
+        and usage.get("reviewed_at") is not None
+    ]
+    evaluated.sort(key=lambda usage: (usage["reviewed_at"], usage.get("created_at", ""), usage.get("usage_id", "")))
+    latest_by_session = {}
+    for usage in evaluated:
+        latest_by_session[usage["session_id"]] = usage
+    recent = sorted(
+        latest_by_session.values(),
+        key=lambda usage: (usage["reviewed_at"], usage.get("created_at", ""), usage.get("usage_id", "")),
+    )[-3:]
+    if len(recent) != 3 or any(usage["result"] != "no_effect" for usage in recent):
+        return False
+    sessions = {usage["session_id"] for usage in recent}
+    return not any(usage["result"] == "helped" and usage["session_id"] in sessions for usage in evaluated)
 
 
-@dataclass
-class PreparedReview:
-    episode: dict[str, Any]
-    candidate: dict[str, Any] | None
-    applications: list[ValidatedApplication]
-
-
-def calculate_lesson_status(lesson: dict[str, Any], evidence: list[dict[str, Any]]) -> str:
-    """Require independent external support, prospective reuse, and no open harm."""
-    if lesson["status"] == "archived":
-        return "archived"
+def calculate_lesson_status(lesson: dict[str, Any], usages: list[dict[str, Any]]) -> str:
+    """Derive trust from support; stop recall on external harm or repeated no-effect."""
+    if lesson["status"] in {"archived", "quarantined"}:
+        return lesson["status"]
     supporting_sessions = set()
     prospective_help = False
-    unresolved_harm = False
-    for item in evidence:
-        if item["outcome_source"] not in EXTERNAL_SOURCES:
+    for usage in usages:
+        if usage["outcome_source"] not in EXTERNAL_SOURCES:
             continue
         if (
-            item["result"] == "observed"
+            usage["result"] == "observed"
             and lesson.get("privacy_scope", "project") == "project"
-            and item["episode_project"] != lesson.get("project")
+            and usage["project"] != lesson.get("project")
         ):
             continue
-        if item["result"] in {"observed", "helped"}:
-            supporting_sessions.add(item["episode_session_id"])
-        if item["result"] == "harmed" and not item["resolved"]:
-            unresolved_harm = True
-        recalled_at = item["recall_created_at"]
+        if usage["result"] == "harmed" and not usage["resolved"]:
+            return "quarantined"
+        if usage["result"] in {"observed", "helped"}:
+            supporting_sessions.add(usage["session_id"])
+        recalled_at = usage.get("recalled_at")
         if (
-            item["result"] == "helped"
-            and item.get("recall_id")
+            usage["result"] == "helped"
             and recalled_at is not None
-            and lesson["created_at"] <= recalled_at <= item["episode_created_at"]
+            and usage.get("reviewed_at") is not None
+            and lesson["created_at"] <= recalled_at <= usage["reviewed_at"]
         ):
             prospective_help = True
-    if len(supporting_sessions) >= 2 and prospective_help and not unresolved_harm:
-        return "stable"
-    return "provisional"
+    if has_no_effect_streak(usages):
+        return "archived"
+    return "stable" if len(supporting_sessions) >= 2 and prospective_help else "provisional"
 
 
 class LearningEngine:
     def __init__(self, root: Path):
         self.store = Store(root)
 
+    @mutation
     def recall(
         self,
         query: str | list[str],
@@ -124,17 +132,22 @@ class LearningEngine:
             }
             for score, _, lesson in candidates[:limit]
         ]
-        if task_id:
-            self.store.insert_recall({
-                "recall_id": new_id("recall"),
-                "task_id": task_id,
-                "session_id": session_id,
-                "harness": harness,
-                "project": project or "default",
-                "query": query if isinstance(query, str) else "\n".join(queries),
-                "lesson_ids": [lesson["lesson_id"] for lesson in recalled],
-                "created_at": utc_now(),
-            })
+        if task_id and recalled:
+            now = utc_now()
+            with self.store.transaction():
+                for lesson in recalled:
+                    self.store.add_usage({
+                        "usage_id": new_id("usage"),
+                        "lesson_id": lesson["lesson_id"],
+                        "task_id": task_id,
+                        "session_id": session_id,
+                        "harness": harness,
+                        "project": project or "default",
+                        "result": "recalled",
+                        "query": query if isinstance(query, str) else "\n".join(queries),
+                        "recalled_at": now,
+                        "created_at": now,
+                    })
         return recalled
 
     def apply_review(
@@ -144,156 +157,131 @@ class LearningEngine:
         harness: str = "manual",
         project: str = "default",
     ) -> dict[str, Any]:
-        if review_event_id:
-            existing = self.store.get_episode_by_source(review_event_id)
-            if existing:
-                return self._review_result(existing, True)
-        prepared = self._prepare_review(review, review_event_id, harness, project)
+        if review_event_id and self.store.get_transcript(review_event_id)["reviewed_at"]:
+            return self._review_result(review_event_id, True)
+        context, candidate, applications = self._prepare_review(review, review_event_id, harness, project)
         with self.store.transaction():
-            if review_event_id:
-                existing = self.store.get_episode_by_source(review_event_id)
-                if existing:
-                    return self._review_result(existing, True)
-            self._commit_review(prepared, review_event_id)
-        episode = self.store.get_episode(prepared.episode["episode_id"])
-        return self._review_result(episode)
+            if review_event_id and self.store.get_transcript(review_event_id)["reviewed_at"]:
+                return self._review_result(review_event_id, True)
+            self._commit_review(context, candidate, applications)
+        return self._review_result(context["review_id"])
 
     def _prepare_review(
-        self,
-        review: dict[str, Any],
-        review_event_id: str | None,
-        harness: str,
-        project: str,
-    ) -> PreparedReview:
-        """Validate untrusted input and resolve references without writing records."""
+        self, review: dict[str, Any], review_event_id: str | None, harness: str, project: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+        """Validate model output and resolve usage references without writing records."""
+        require_fields(review, ("task_id", "session_id"))
+        if not all(isinstance(review[field], str) for field in ("task_id", "session_id")):
+            raise ValidationError("task_id and session_id must be strings")
         if review_event_id:
-            transcript = self.store.get_transcript(review_event_id)
-            expected_session = transcript["payload"].get("session_id")
-            if expected_session and review.get("session_id") != expected_session:
+            payload = self.store.get_transcript(review_event_id)["payload"]
+            if payload.get("session_id") and review["session_id"] != payload["session_id"]:
                 raise EvidenceError("worker session_id does not match the transcript")
-            harness = transcript["payload"].get("source", harness)
-            project = transcript["payload"].get("cwd") or project
-        task_id = review["task_id"]
-        session_id = review["session_id"]
-        observations = review.get("observations", [])
-        if not isinstance(observations, list):
-            raise ValidationError("observations must be a list")
-        for observation in observations:
-            if not isinstance(observation, dict):
-                raise ValidationError("each observation must be an object")
-            validate_observation(observation)
-        if not isinstance(review.get("alternative_explanations", []), list):
-            raise ValidationError("alternative_explanations must be a list")
-        episode_id = review.get("episode_id")
-        if not episode_id and review_event_id:
-            episode_id = "episode_" + content_hash(review_event_id)[:20]
-        episode = {
-            "schema_version": 1,
-            "episode_id": episode_id or new_id("episode"),
-            "task_id": task_id,
-            "session_id": session_id,
-            "harness": harness,
-            "project": project,
-            "outcome": review.get("outcome"),
-            "surprise": review.get("surprise", ""),
-            "causal_hypothesis": review.get("causal_hypothesis", ""),
-            "alternative_explanations": review.get("alternative_explanations", []),
-            "observations": observations,
-            "source_event_id": review_event_id,
-            "created_at": utc_now(),
+            harness = payload.get("source", harness)
+            project = payload.get("cwd") or project
+        now = utc_now()
+        context = {
+            "task_id": review["task_id"], "session_id": review["session_id"],
+            "harness": harness, "project": project, "source_event_id": review_event_id,
+            "review_id": review_event_id or new_id("review"), "reviewed_at": now, "created_at": now,
         }
-        validate_episode(episode)
-        candidate = review.get("lesson")
-        if candidate:
-            if not isinstance(candidate, dict) or not isinstance(candidate.get("statement"), str):
-                raise ValidationError("lesson statement must be a string")
-            if not isinstance(candidate.get("required_capabilities", []), list) or not all(
-                isinstance(item, str) for item in candidate.get("required_capabilities", [])
-            ):
-                raise ValidationError("required_capabilities must be a list of strings")
-            self._observation_at(candidate, observations, required=False)
-            lesson_id = lesson_fingerprint(candidate["statement"], candidate["scope"], project=project)
-            validate_lesson({
-                "lesson_id": lesson_id,
-                "statement": candidate["statement"],
-                "scope": candidate["scope"],
-                "status": "provisional",
-                "created_at": episode["created_at"],
-            })
-        recalls = self.store.recalls_for_session(session_id)
-        applications = []
         review_applications = review.get("applications", [])
         if not isinstance(review_applications, list):
             raise ValidationError("applications must be a list")
+        recalls = self.store.usage_for_session(review["session_id"], recalled_only=True)
+        applications = []
+        applied_recalls = set()
         for application in review_applications:
             if not isinstance(application, dict):
                 raise ValidationError("each application must be an object")
+            require_fields(application, ("lesson_id",))
+            if not isinstance(application["lesson_id"], str) or not application["lesson_id"].strip():
+                raise ValidationError("lesson_id must be a non-empty string")
+            if application.get("recall_id") is not None and (
+                not isinstance(application["recall_id"], str) or not application["recall_id"].strip()
+            ):
+                raise ValidationError("recall_id must be a non-empty string when supplied")
+            require_enum(application.get("result"), APPLICATION_RESULTS, "result")
             lesson = self.store.get_lesson(application["lesson_id"])
-            if lesson["status"] == "archived":
-                raise EvidenceError(f"archived lesson cannot be applied: {lesson['lesson_id']}")
-            if application.get("result") not in APPLICATION_RESULTS:
-                raise ValidationError(f"invalid application result: {application.get('result')!r}")
-            observation = self._observation_at(application, observations)
-            recall = self._matching_recall(recalls, application, task_id)
-            applications.append(ValidatedApplication(
-                lesson_id=lesson["lesson_id"],
-                recall_id=recall["recall_id"],
-                result=application["result"],
-                observation=observation,
-            ))
-        return PreparedReview(episode, candidate, applications)
+            validate_usage_outcome(application)
+            recall = self._matching_recall(recalls, application, context)
+            self._validate_disabled_recall(lesson, recall)
+            if recall["usage_id"] in applied_recalls:
+                raise ValidationError("each recalled usage may have only one result per review")
+            applied_recalls.add(recall["usage_id"])
+            applications.append({
+                **context, "lesson_id": lesson["lesson_id"], "result": application["result"],
+                "recall_id": recall["usage_id"], "recalled_at": recall["recalled_at"], "query": recall["query"],
+                "outcome_source": application["outcome_source"],
+                "observation_summary": application["observation_summary"],
+            })
+        candidate = review.get("lesson")
+        if any(
+            application["result"] == "harmed" and application["outcome_source"] in EXTERNAL_SOURCES
+            for application in applications
+        ):
+            candidate = None
+        if candidate is not None:
+            if not isinstance(candidate, dict) or not isinstance(candidate.get("statement"), str):
+                raise ValidationError("lesson statement must be a string")
+            capabilities = candidate.get("required_capabilities", [])
+            if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
+                raise ValidationError("required_capabilities must be a list of strings")
+            validate_usage_outcome(candidate, required=False)
+            validate_lesson({
+                **candidate, "lesson_id": lesson_fingerprint(candidate["statement"], candidate["scope"], project=project),
+                "status": "provisional", "created_at": now,
+            })
+        return context, candidate, applications
 
-    def _commit_review(self, prepared: PreparedReview, review_event_id: str | None) -> None:
-        """Persist the complete review inside the caller's transaction."""
-        episode = prepared.episode
-        candidate = prepared.candidate
-        lesson_id = self._candidate_lesson_id(candidate, episode["project"]) if candidate else None
-        for application in prepared.applications:
-            if self.store.get_lesson(application.lesson_id)["status"] == "archived":
-                raise EvidenceError(f"archived lesson cannot be applied: {application.lesson_id}")
-        self.store.insert_episode(episode)
+    def _commit_review(
+        self, context: dict[str, Any], candidate: dict[str, Any] | None,
+        applications: list[dict[str, Any]],
+    ) -> None:
+        """Save rules and usage history together with the log's reviewed marker."""
         touched = set()
-        if candidate:
-            if not self.store.lesson_exists(lesson_id):
-                self.store.create_lesson({
-                    "schema_version": 1,
-                    "lesson_id": lesson_id,
-                    "statement": candidate["statement"].strip(),
-                    "scope": candidate["scope"],
-                    "status": "provisional",
-                    "required_capabilities": candidate.get("required_capabilities", []),
-                    "privacy_scope": "project",
-                    "project": episode["project"],
-                    "created_at": episode["created_at"],
-                    "updated_at": episode["created_at"],
-                })
-            source, summary = self._lesson_observation(candidate, episode["observations"])
-            self.store.add_evidence({
-                "evidence_id": new_id("evidence"),
-                "lesson_id": lesson_id,
-                "episode_id": episode["episode_id"],
-                "result": "observed",
-                "outcome_source": source,
-                "observation_summary": summary,
-                "created_at": episode["created_at"],
+        if candidate is not None and not self._candidate_allowed(candidate, context, applications):
+            candidate = None
+        if candidate is not None:
+            lesson_id = self._candidate_lesson_id(candidate, context["project"])
+            self.store.create_lesson({
+                "lesson_id": lesson_id, "statement": candidate["statement"].strip(), "scope": candidate["scope"],
+                "status": "provisional", "required_capabilities": candidate.get("required_capabilities", []),
+                "privacy_scope": "project", "project": context["project"],
+                "created_at": context["created_at"], "updated_at": context["created_at"],
+            })
+            self.store.add_usage({
+                **context, "usage_id": new_id("usage"), "lesson_id": lesson_id, "result": "observed",
+                "outcome_source": candidate.get("outcome_source", "unknown"),
+                "observation_summary": candidate.get("observation_summary", ""),
             })
             touched.add(lesson_id)
-        for application in prepared.applications:
-            self.store.add_evidence({
-                "evidence_id": new_id("evidence"),
-                "lesson_id": application.lesson_id,
-                "episode_id": episode["episode_id"],
-                "recall_id": application.recall_id,
-                "result": application.result,
-                "outcome_source": application.observation["source"],
-                "observation_summary": application.observation["summary"],
-                "created_at": episode["created_at"],
-            })
-            touched.add(application.lesson_id)
-        for touched_id in touched:
-            self._refresh_status(touched_id)
-        if review_event_id:
-            self.store.mark_reviewed(review_event_id, episode["created_at"])
+        for application in applications:
+            lesson_id = application["lesson_id"]
+            lesson = self.store.get_lesson(lesson_id)
+            self._validate_disabled_recall(lesson, {"recalled_at": application["recalled_at"]})
+            self.store.add_usage({**application, "usage_id": new_id("usage")})
+            touched.add(lesson_id)
+        for lesson_id in touched:
+            self._refresh_status(lesson_id)
+        if context["source_event_id"]:
+            self.store.mark_reviewed(context["source_event_id"], context["reviewed_at"])
+
+    def _candidate_allowed(
+        self, candidate: dict[str, Any], context: dict[str, Any], applications: list[dict[str, Any]],
+    ) -> bool:
+        fingerprint = lesson_fingerprint(candidate["statement"], candidate["scope"])
+        recalled_ids = {application["lesson_id"] for application in applications}
+        for lesson in self.store.list_lessons():
+            if lesson["status"] not in {"quarantined", "archived"}:
+                continue
+            applicable = (
+                lesson.get("privacy_scope") == "user" or lesson.get("project") == context["project"]
+                or lesson["lesson_id"] in recalled_ids
+            )
+            if applicable and fingerprint == lesson_fingerprint(lesson["statement"], lesson["scope"]):
+                return False
+        return True
 
     def _candidate_lesson_id(self, candidate: dict[str, Any], project: str) -> str:
         statement, scope = candidate["statement"], candidate["scope"]
@@ -305,73 +293,191 @@ class LearningEngine:
         return scoped_id
 
     @staticmethod
-    def _observation_at(record, observations, required: bool = True) -> dict[str, Any] | None:
-        index = record.get("observation_index")
-        if index is None and not required:
-            return None
-        if not isinstance(index, int) or not 0 <= index < len(observations):
-            raise EvidenceError("observation_index is invalid")
-        return observations[index]
-
-    def _lesson_observation(self, candidate, observations) -> tuple[str, str]:
-        observation = self._observation_at(candidate, observations, required=False)
-        if observation is None:
-            return "unknown", ""
-        return observation["source"], observation["summary"]
-
-    @staticmethod
-    def _matching_recall(recalls: list[dict[str, Any]], application: dict[str, Any], task_id: str) -> dict[str, Any]:
-        lesson_id = application["lesson_id"]
+    def _matching_recall(
+        recalls: list[dict[str, Any]], application: dict[str, Any], context: dict[str, Any],
+    ) -> dict[str, Any]:
         matches = [
             recall for recall in recalls
-            if lesson_id in recall["lesson_ids"] and recall["task_id"] == task_id
+            if recall["lesson_id"] == application["lesson_id"]
+            and recall["task_id"] == context["task_id"]
+            and recall["recalled_at"] <= context["reviewed_at"]
+            and (not application.get("recall_id") or recall["usage_id"] == application["recall_id"])
         ]
-        recall_id = application.get("recall_id")
-        if recall_id:
-            matches = [recall for recall in matches if recall["recall_id"] == recall_id]
         if not matches:
             raise EvidenceError("worker attempted to apply a lesson that was not recalled by this session")
         return matches[-1]
 
-    def _review_result(self, episode, already_applied: bool = False) -> dict[str, Any]:
-        evidence = self.store.evidence_for_episode(episode["episode_id"])
-        lesson = None
-        observed = next((item for item in evidence if item["result"] == "observed"), None)
-        if observed:
-            lesson = self.store.get_lesson(observed["lesson_id"])
+    def _review_result(self, review_id: str, already_applied: bool = False) -> dict[str, Any]:
+        usages = self.store.usage_for_review(review_id)
+        observed = next((item for item in usages if item["result"] == "observed"), None)
         return {
-            "episode": episode,
-            "lesson": lesson,
-            "applications": [item for item in evidence if item["result"] != "observed"],
+            "review_id": review_id,
+            "lesson": self.store.get_lesson(observed["lesson_id"]) if observed else None,
+            "applications": [item for item in usages if item["result"] != "observed"],
             "already_applied": already_applied,
         }
 
     def _refresh_status(self, lesson_id: str) -> None:
         lesson = self.store.get_lesson(lesson_id)
-        if lesson["status"] == "archived":
+        if lesson["status"] in {"archived", "quarantined"}:
             return
-        evidence = self.store.evidence_for_status(lesson_id)
-        lesson["status"] = calculate_lesson_status(lesson, evidence)
+        status = calculate_lesson_status(lesson, self.store.usage_for_lesson(lesson_id))
+        if status == "quarantined" and self.repair_generation(lesson_id) >= 3:
+            status = "archived"
+            lesson["repair_error"] = "Automatic revision limit reached after three generations"
+        lesson["status"] = status
         lesson["updated_at"] = utc_now()
         self.store.save_lesson(lesson)
 
+    def _disable_cutoff(self, lesson: dict[str, Any]) -> str:
+        harm_times = [
+            usage.get("reviewed_at") or usage["created_at"]
+            for usage in self.store.usage_for_lesson(lesson["lesson_id"])
+            if usage["result"] == "harmed" and not usage["resolved"]
+            and usage["outcome_source"] in EXTERNAL_SOURCES
+        ]
+        return min([lesson["updated_at"], *harm_times])
+
+    def _validate_disabled_recall(self, lesson: dict[str, Any], recall: dict[str, Any]) -> None:
+        if lesson["status"] in {"archived", "quarantined"} and recall["recalled_at"] > self._disable_cutoff(lesson):
+            raise EvidenceError("disabled lesson may only receive results from a recall made before disabling")
+
+    def repair_generation(self, lesson_id: str) -> int:
+        generation = 0
+        seen = set()
+        while lesson_id:
+            if lesson_id in seen:
+                raise EvidenceError("cycle in lesson replacement lineage")
+            seen.add(lesson_id)
+            lesson = self.store.get_lesson(lesson_id)
+            lesson_id = lesson.get("replaces_lesson_id")
+            if lesson_id:
+                generation += 1
+        return generation
+
+    def _replacement(self, lesson_id: str) -> dict[str, Any] | None:
+        return next((
+            lesson for lesson in self.store.list_lessons()
+            if lesson.get("replaces_lesson_id") == lesson_id
+        ), None)
+
+    def next_repair(self, *, now: float | None = None) -> dict[str, Any] | None:
+        now = time.time() if now is None else now
+        candidates = [
+            lesson for lesson in self.store.list_lessons()
+            if lesson["status"] == "quarantined"
+            and lesson.get("repair_attempts", 0) < 3
+            and lesson.get("repair_after", 0) <= now
+            and self._replacement(lesson["lesson_id"]) is None
+            and self.repair_generation(lesson["lesson_id"]) < 3
+        ]
+        return min(candidates, key=lambda lesson: (self._disable_cutoff(lesson), lesson["lesson_id"])) if candidates else None
+
     @mutation
-    def resolve_counterexample(self, lesson_id: str, scope: dict[str, Any]) -> dict[str, Any]:
+    def record_repair_failure(
+        self, lesson_id: str, error: str, *, now: float | None = None,
+    ) -> dict[str, Any]:
         lesson = self.store.get_lesson(lesson_id)
-        validate_lesson({**lesson, "scope": scope})
-        lesson["scope"] = scope
+        if lesson["status"] != "quarantined" or self._replacement(lesson_id) is not None:
+            return lesson
+        now = time.time() if now is None else now
+        lesson["repair_attempts"] = min(3, lesson.get("repair_attempts", 0) + 1)
+        lesson["repair_after"] = now + 3600
+        lesson["repair_error"] = str(error)[-1000:]
         self.store.save_lesson(lesson)
-        self.store.resolve_counterexamples(lesson_id)
-        self._refresh_status(lesson_id)
         return self.store.get_lesson(lesson_id)
 
     @mutation
-    def archive(self, lesson_id: str) -> dict[str, Any]:
+    def revise(
+        self, lesson_id: str, replacement: dict[str, Any], *, project: str | None = None,
+    ) -> dict[str, Any]:
+        source = self.store.get_lesson(lesson_id)
+        if not isinstance(replacement, dict):
+            raise ValidationError("replacement must be an object")
+        validate_lesson({**replacement, "lesson_id": "replacement", "status": "provisional", "created_at": utc_now()})
+        capabilities = replacement.get("required_capabilities", [])
+        if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
+            raise ValidationError("required_capabilities must be a list of strings")
+        if lesson_fingerprint(source["statement"], source["scope"]) == lesson_fingerprint(replacement["statement"], replacement["scope"]):
+            raise ValidationError("replacement must change the rule or its scope")
+        harms = [
+            usage for usage in self.store.usage_for_lesson(lesson_id)
+            if usage["result"] == "harmed" and not usage["resolved"]
+            and usage["outcome_source"] in EXTERNAL_SOURCES
+        ]
+        trigger = max(harms, key=lambda usage: (usage["created_at"], usage["usage_id"])) if harms else None
+        if source.get("privacy_scope", "project") == "project":
+            project = source.get("project") or "default"
+        elif project is None:
+            project = trigger["project"] if trigger else None
+        if not isinstance(project, str) or not project.strip():
+            raise ValidationError("revising a public rule requires a task project")
+        child = self._replacement(lesson_id)
+        target_id = lesson_fingerprint(replacement["statement"], replacement["scope"], project=project)
+        if child is not None:
+            if child["lesson_id"] != target_id:
+                raise EvidenceError("this rule already has a different replacement")
+            return {"lesson": child, "replaced_lesson": source, "already_revised": True}
+        if self.store.lesson_exists(target_id):
+            raise EvidenceError("replacement fingerprint already belongs to another rule")
+        now = utc_now()
+        lesson = {
+            "lesson_id": target_id, "statement": replacement["statement"].strip(), "scope": replacement["scope"],
+            "required_capabilities": capabilities, "status": "provisional", "privacy_scope": "project",
+            "project": project, "source_lesson_id": None, "public_approved_by": None,
+            "replaces_lesson_id": lesson_id, "repair_attempts": 0, "repair_after": 0, "repair_error": None,
+            "created_at": now, "updated_at": now,
+        }
+        if not self.store.create_lesson(lesson):
+            raise EvidenceError("replacement creation conflicted with an existing rule")
+        self.store.add_usage({
+            "usage_id": new_id("usage"), "lesson_id": target_id,
+            "task_id": trigger["task_id"] if trigger else "revision",
+            "session_id": trigger["session_id"] if trigger else "manual",
+            "harness": trigger["harness"] if trigger else "manual", "project": project,
+            "result": "observed", "outcome_source": "unknown",
+            "observation_summary": "Unverified replacement; external evidence must be collected in later tasks",
+            "review_id": f"repair:{lesson_id}", "source_event_id": None,
+            "reviewed_at": now, "created_at": now,
+        })
+        source = self.archive(lesson_id)
+        return {"lesson": self.store.get_lesson(target_id), "replaced_lesson": source, "already_revised": False}
+
+    @mutation
+    def apply_repair(self, lesson_id: str, response: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(response, dict):
+            raise ValidationError("repair response must be an object")
+        require_enum(response.get("action"), frozenset({"replace", "archive", "defer"}), "action")
+        reason = response.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("repair reason must be a non-empty string")
+        source = self.store.get_lesson(lesson_id)
+        if source["status"] == "archived":
+            child = self._replacement(lesson_id)
+            if child is not None and response["action"] == "replace":
+                return {"action": "replace", "lesson": child, "replaced_lesson": source, "already_revised": True}
+            return {"action": "archive", "lesson": source, "already_applied": True}
+        if source["status"] != "quarantined":
+            raise EvidenceError("automatic repair requires a quarantined rule")
+        if self.repair_generation(lesson_id) >= 3:
+            return {"action": "archive", "lesson": self.archive(lesson_id, "Automatic revision limit reached after three generations")}
+        if response["action"] == "replace":
+            return {"action": "replace", **self.revise(lesson_id, response.get("replacement"))}
+        if response["action"] == "archive":
+            return {"action": "archive", "lesson": self.archive(lesson_id, reason)}
+        raise ValidationError(reason)
+
+    @mutation
+    def archive(self, lesson_id: str, reason: str | None = None) -> dict[str, Any]:
         lesson = self.store.get_lesson(lesson_id)
+        if lesson["status"] == "archived":
+            return lesson
         lesson["status"] = "archived"
+        if reason is not None:
+            lesson["repair_error"] = str(reason)[-1000:]
         lesson["updated_at"] = utc_now()
         self.store.save_lesson(lesson)
-        return lesson
+        return self.store.get_lesson(lesson_id)
 
     @mutation
     def publicize(
@@ -405,31 +511,38 @@ class LearningEngine:
             "public_approved_by": approved_by,
             "created_at": now,
             "updated_at": now,
+            "replaces_lesson_id": None,
+            "repair_attempts": 0,
+            "repair_after": 0,
+            "repair_error": None,
         }
         validate_lesson(public)
         self.store.create_lesson(public)
-        for item in self.store.evidence_for_lesson(lesson_id):
-            copied = {**item, "evidence_id": new_id("evidence"), "lesson_id": public_id}
-            self.store.add_evidence(copied)
+        for item in self.store.usage_for_lesson(lesson_id):
+            if item["result"] != "recalled":
+                self.store.add_usage({
+                    **item, "usage_id": new_id("usage"), "lesson_id": public_id,
+                    "review_id": f"public:{public_id}:{item['review_id']}",
+                })
         return public
 
     def metrics(self) -> dict[str, Any]:
         lessons = self.store.list_lessons()
-        evidence = self.store.list_evidence()
+        usages = self.store.list_usage()
         stable_ids = {lesson["lesson_id"] for lesson in lessons if lesson["status"] == "stable"}
         return {
             "lessons": {
                 status: sum(lesson["status"] == status for lesson in lessons)
-                for status in ("provisional", "stable", "archived")
+                for status in ("provisional", "stable", "quarantined", "archived")
             },
             "applications": {
-                result: sum(item["result"] == result for item in evidence)
+                result: sum(item["result"] == result for item in usages)
                 for result in APPLICATION_RESULTS
             },
             "externally_supported_improvement": any(
                 item["result"] == "helped"
                 and item["outcome_source"] in EXTERNAL_SOURCES
                 and item["lesson_id"] in stable_ids
-                for item in evidence
+                for item in usages
             ),
         }

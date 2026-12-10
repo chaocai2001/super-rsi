@@ -28,20 +28,18 @@ class SkillManagerTest(unittest.TestCase):
 
     def _stable_lesson(self) -> dict:
         first = self.engine.apply_review({
-            "task_id": "a", "session_id": "session-a", "outcome": "success",
-            "observations": [{"source": "test", "summary": "1 passed"}],
+            "task_id": "a", "session_id": "session-a",
             "lesson": {
                 "statement": "Always inspect collected test counts", "scope": {"when": "running automated tests"},
-                "observation_index": 0,
+                "outcome_source": "test", "observation_summary": "1 passed",
             },
             "applications": [],
         })
         lesson = first["lesson"]
         self.engine.recall("test counts", task_id="b", session_id="session-b")
         self.engine.apply_review({
-            "task_id": "b", "session_id": "session-b", "outcome": "success",
-            "observations": [{"source": "test", "summary": "1 passed"}],
-            "applications": [{"lesson_id": lesson["lesson_id"], "observation_index": 0, "result": "helped"}],
+            "task_id": "b", "session_id": "session-b",
+            "applications": [{"lesson_id": lesson["lesson_id"], "outcome_source": "test", "observation_summary": "1 passed", "result": "helped"}],
             "lesson": None,
         })
         return self.engine.store.get_lesson(lesson["lesson_id"])
@@ -139,9 +137,8 @@ class SkillManagerTest(unittest.TestCase):
 
     def test_provisional_lesson_cannot_create_candidate(self) -> None:
         result = self.engine.apply_review({
-            "task_id": "c", "session_id": "session-c", "outcome": "failure",
-            "observations": [{"source": "test", "summary": "failed"}],
-            "lesson": {"statement": "A provisional rule", "scope": {"when": "testing"}, "observation_index": 0},
+            "task_id": "c", "session_id": "session-c",
+            "lesson": {"statement": "A provisional rule", "scope": {"when": "testing"}, "outcome_source": "test", "observation_summary": "failed"},
             "applications": [],
         })
         with self.assertRaises(EvidenceError):
@@ -284,6 +281,323 @@ class SkillManagerTest(unittest.TestCase):
                 self.manager.publish(revision["revision_id"], "reviewer")
         self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "candidate")
         self.assertFalse((self.manager.skills / "testing-verification").exists())
+
+    def publish_with_exports(self):
+        published = self.manager.publish(self.propose()["revision_id"], "human")
+        exported = [self.manager.export("testing-verification", harness, self.root / harness)
+                    for harness in ("codex", "kimi")]
+        return published, exported
+
+    def test_invalid_rule_disables_managed_copies_and_preserves_snapshots(self) -> None:
+        published, exported = self.publish_with_exports()
+        self.engine.archive(self.lesson["lesson_id"])
+        result = self.manager.disable_invalid_skills()
+        self.assertEqual(len(result["changed"]), 3)
+        self.assertEqual(result["attention"], [])
+        self.assertFalse((self.manager.skills / "testing-verification").exists())
+        self.assertTrue(all(not Path(record["destination"]).exists() for record in exported))
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "disabled")
+        self.assertTrue(all(record["state"] == "disabled" for record in self.manager.store.exports().values()))
+        snapshots = list((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md"))
+        self.assertEqual(len(snapshots), 3)
+        self.assertTrue(all(file.read_text() == skill_content() for file in snapshots))
+        self.assertEqual(self.manager.disable_invalid_skills(), {"changed": [], "attention": []})
+        with self.assertRaisesRegex(EvidenceError, "inactive lessons"):
+            self.manager.export("testing-verification", "codex", self.root / "other")
+        self.assertEqual(self.manager.store.get_revision(published["revision_id"])["status"], "published")
+
+    def test_modified_copies_are_preserved_while_other_copies_stop(self) -> None:
+        _, exports = self.publish_with_exports()
+        canonical = self.manager.skills / "testing-verification" / "SKILL.md"
+        first = Path(exports[0]["destination"]) / "SKILL.md"
+        canonical.write_text("manual canonical")
+        first.write_text("manual exported copy")
+        self.engine.archive(self.lesson["lesson_id"])
+        result = self.manager.disable_invalid_skills()
+        self.assertEqual(canonical.read_text(), "manual canonical")
+        self.assertEqual(first.read_text(), "manual exported copy")
+        self.assertFalse(Path(exports[1]["destination"]).exists())
+        self.assertEqual({item["kind"] for item in result["attention"]}, {"unmanaged"})
+        self.assertEqual(len(result["attention"]), 2)
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "disabled_with_unmanaged_changes")
+        with self.manager.store.transaction() as connection:
+            before = connection.total_changes
+            self.assertEqual(len(self.manager.invalid_skill_attention()), 2)
+            self.assertEqual(connection.total_changes, before)
+
+    def test_locked_and_pinned_invalid_skills_only_report_attention(self) -> None:
+        _, exports = self.publish_with_exports()
+        self.engine.archive(self.lesson["lesson_id"])
+        for field in ("locked", "pinned"):
+            with self.subTest(field=field):
+                self.manager.set_protection("testing-verification", locked=field == "locked", pinned=field == "pinned")
+                before = self.manager.store.registry()
+                result = self.manager.disable_invalid_skills()
+                self.assertEqual(result["changed"], [])
+                self.assertEqual(result["attention"][0]["kind"], "protected")
+                self.assertEqual(self.manager.store.registry(), before)
+                self.assertTrue((self.manager.skills / "testing-verification").exists())
+                self.assertTrue(all(Path(record["destination"]).exists() for record in exports))
+
+    def test_restore_refuses_an_archived_skill_with_disabled_rule(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.manager.store.update_skill("testing-verification", {"last_used_at": "2020-01-01T00:00:00Z"})
+        self.manager.curate()
+        self.engine.archive(self.lesson["lesson_id"])
+        with self.assertRaisesRegex(EvidenceError, "inactive lessons"):
+            self.manager.restore("testing-verification")
+        self.assertFalse((self.manager.skills / "testing-verification").exists())
+
+    def test_interruption_after_disable_intent_recovers_without_losing_package(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        with mock.patch.object(self.manager, "_finish_disable", side_effect=KeyboardInterrupt("crash")):
+            with self.assertRaises(KeyboardInterrupt):
+                self.manager.disable_invalid_skills()
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "disabling")
+        self.assertTrue((self.manager.skills / "testing-verification").exists())
+        recovered = SkillManager(self.root, self.engine)
+        result = recovered.disable_invalid_skills()
+        self.assertEqual(result["attention"], [])
+        self.assertFalse((recovered.skills / "testing-verification").exists())
+        self.assertEqual(recovered.store.registry()["skills"]["testing-verification"]["state"], "disabled")
+        self.assertEqual(len(list((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md"))), 1)
+
+    def test_manual_edit_after_disable_intent_is_preserved(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        original = self.manager._finish_disable
+        target = self.manager.skills / "testing-verification" / "SKILL.md"
+        def edit_after_intent(copy, snapshot):
+            target.write_text("manual change after intent")
+            return original(copy, snapshot)
+        with mock.patch.object(self.manager, "_finish_disable", side_effect=edit_after_intent):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual(target.read_text(), "manual change after intent")
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+        self.assertEqual(next((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md")).read_text(), skill_content())
+
+    def test_disable_snapshot_failure_leaves_files_active_and_reports_error(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        with mock.patch("super_rsi.skills.sync_package", side_effect=OSError("disk full")):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual(result["changed"], [])
+        self.assertEqual(result["attention"][0]["kind"], "disable_error")
+        self.assertTrue((self.manager.skills / "testing-verification").exists())
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "active")
+        self.assertEqual(self.manager.disable_invalid_skills()["attention"], [])
+
+    def test_old_export_is_disabled_even_when_current_revision_is_valid(self) -> None:
+        first, exports = self.publish_with_exports()
+        replacement = {**self.lesson, "lesson_id": "replacement", "statement": "Check relevant configured tests"}
+        self.manager.store.create_lesson(replacement)
+        candidate = self.manager.propose(
+            "testing-verification", [replacement["lesson_id"]],
+            skill_content(body="New corrected procedure"), first["after_hash"],
+        )
+        self.manager.publish(candidate["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        result = self.manager.disable_invalid_skills()
+        self.assertEqual(len(result["changed"]), 2)
+        self.assertEqual(result["attention"], [])
+        self.assertTrue((self.manager.skills / "testing-verification").exists())
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "active")
+        self.assertTrue(all(not Path(record["destination"]).exists() for record in exports))
+
+    def test_disable_refuses_an_outer_transaction_before_touching_files(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        with self.manager.store.transaction():
+            with self.assertRaisesRegex(EvidenceError, "事务外"):
+                self.manager.disable_invalid_skills()
+        self.assertTrue((self.manager.skills / "testing-verification").exists())
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "active")
+
+    def test_manual_edit_during_disable_rename_is_restored_and_reported(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        target = self.manager.skills / "testing-verification"
+        original = Path.rename
+        def edit_during_move(path, destination):
+            result = original(path, destination)
+            if path == target:
+                (Path(destination) / "SKILL.md").write_text("manual change during move")
+            return result
+        with mock.patch.object(Path, "rename", edit_during_move):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual((target / "SKILL.md").read_text(), "manual change during move")
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+        self.assertEqual(next((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md")).read_text(), skill_content())
+
+    def test_manually_replaced_directory_or_symlink_is_not_removed(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        target = self.manager.skills / "testing-verification"
+        original = self.root / "manual-package"
+        target.rename(original)
+        target.symlink_to(original, target_is_directory=True)
+        result = self.manager.disable_invalid_skills()
+        self.assertTrue(target.is_symlink())
+        self.assertEqual((original / "SKILL.md").read_text(), skill_content())
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+
+    def test_quarantined_rule_stops_its_published_skill(self) -> None:
+        self.publish_with_exports()
+        self.engine.recall("test counts", task_id="later", session_id="later")
+        self.engine.apply_review({
+            "task_id": "later", "session_id": "later", "lesson": None,
+            "applications": [{
+                "lesson_id": self.lesson["lesson_id"], "result": "harmed",
+                "outcome_source": "test", "observation_summary": "The rule caused an invalid check",
+            }],
+        })
+        self.assertEqual(self.engine.store.get_lesson(self.lesson["lesson_id"])["status"], "quarantined")
+        result = self.manager.disable_invalid_skills()
+        self.assertEqual(result["attention"], [])
+        self.assertFalse((self.manager.skills / "testing-verification").exists())
+        self.assertEqual(len(result["changed"]), 3)
+
+    def test_unreadable_copy_reports_error_without_blocking_other_exports(self) -> None:
+        _, exports = self.publish_with_exports()
+        self.engine.archive(self.lesson["lesson_id"])
+        target = self.manager.skills / "testing-verification"
+        original = package_hash
+        def unreadable(path):
+            if path == target:
+                raise PermissionError("cannot read canonical package")
+            return original(path)
+        with mock.patch("super_rsi.skills.package_hash", side_effect=unreadable):
+            result = self.manager.disable_invalid_skills()
+            self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "disable_error")
+        self.assertEqual(len(result["changed"]), 2)
+        self.assertEqual(result["attention"][0]["kind"], "disable_error")
+        self.assertTrue(target.exists())
+        self.assertTrue(all(not Path(record["destination"]).exists() for record in exports))
+
+    def test_edit_during_disabled_metadata_commit_is_restored_and_reported(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        target = self.manager.skills / "testing-verification"
+        original = self.manager._set_copy_state
+        mutated = []
+        def edit_at_commit(copy, state):
+            result = original(copy, state)
+            if state == "disabled" and not mutated:
+                snapshot = self.manager._disable_snapshot(copy)
+                tombstone = self.manager._disable_tombstone(copy, snapshot)
+                (tombstone / "SKILL.md").write_text("manual edit at metadata commit")
+                mutated.append(True)
+            return result
+        with mock.patch.object(self.manager, "_set_copy_state", side_effect=edit_at_commit):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual((target / "SKILL.md").read_text(), "manual edit at metadata commit")
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+        self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "unmanaged")
+
+    def test_recreated_original_path_is_preserved_and_reported(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        target = self.manager.skills / "testing-verification"
+        original = Path.rename
+        def recreate_after_move(path, destination):
+            result = original(path, destination)
+            if path == target:
+                target.mkdir()
+                (target / "SKILL.md").write_text(skill_content())
+            return result
+        with mock.patch.object(Path, "rename", recreate_after_move):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual((target / "SKILL.md").read_text(), skill_content())
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+        self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "unmanaged")
+        self.assertTrue(list(target.parent.glob(".testing-verification.disabled-*")))
+
+    def test_moved_original_is_archived_without_recursive_cleanup(self) -> None:
+        import shutil
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        deleted_sources = []
+        original = shutil.rmtree
+        def cleanup(path, *args, **kwargs):
+            if ".disabled-" in Path(path).name:
+                deleted_sources.append(str(path))
+                (Path(path) / "SKILL.md").write_text("late editor write")
+            return original(path, *args, **kwargs)
+        with mock.patch("super_rsi.skills.shutil.rmtree", side_effect=cleanup):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual(result["attention"], [])
+        self.assertEqual(deleted_sources, [])
+        moved = list((self.manager.archive / ".disabled-sources").rglob("SKILL.md"))
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].read_text(), skill_content())
+
+    def test_late_edit_to_retained_original_is_detected_on_read_and_retry(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        self.manager.disable_invalid_skills()
+        moved = next((self.manager.archive / ".disabled-sources").rglob("SKILL.md"))
+        moved.write_text("late editor modification")
+        with self.manager.store.transaction() as connection:
+            before = connection.total_changes
+            self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "unmanaged")
+            self.assertEqual(connection.total_changes, before)
+        result = self.manager.disable_invalid_skills()
+        target = self.manager.skills / "testing-verification" / "SKILL.md"
+        self.assertEqual(target.read_text(), "late editor modification")
+        self.assertEqual(result["attention"][0]["kind"], "unmanaged")
+        self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "disabled_with_unmanaged_changes")
+
+    def test_cross_device_move_keeps_source_and_reports_recoverable_error(self) -> None:
+        import errno
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        original = Path.rename
+        def cross_device(path, destination):
+            if ".disabled-" in path.name:
+                raise OSError(errno.EXDEV, "cross-device move", str(path))
+            return original(path, destination)
+        with mock.patch.object(Path, "rename", cross_device):
+            result = self.manager.disable_invalid_skills()
+        self.assertEqual(result["attention"][0]["kind"], "disable_error")
+        tombstone = next(self.manager.skills.glob(".testing-verification.disabled-*"))
+        self.assertEqual((tombstone / "SKILL.md").read_text(), skill_content())
+        self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "disable_error")
+        self.assertEqual(self.manager.disable_invalid_skills()["attention"], [])
+        self.assertFalse(tombstone.exists())
+        self.assertEqual(next((self.manager.archive / ".disabled-sources").rglob("SKILL.md")).read_text(), skill_content())
+
+    def test_ordinary_disabled_named_skill_cannot_overwrite_lifecycle_backups(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        self.manager.disable_invalid_skills()
+        snapshot = next((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md"))
+        moved = next((self.manager.archive / ".disabled-sources").rglob("SKILL.md"))
+        expected_snapshot, expected_source = snapshot.read_bytes(), moved.read_bytes()
+        replacement = {**self.lesson, "lesson_id": "valid-other-rule", "statement": "A valid distinct rule"}
+        self.manager.store.create_lesson(replacement)
+        for name in ("disabled", "disabled-source"):
+            candidate = self.manager.propose(name, [replacement["lesson_id"]], skill_content(name=name), "")
+            self.manager.publish(candidate["revision_id"], "human")
+            self.manager.store.update_skill(name, {"last_used_at": "2020-01-01T00:00:00Z"})
+        self.manager.curate()
+        self.assertTrue((self.manager.archive / "disabled" / "SKILL.md").is_file())
+        self.assertTrue((self.manager.archive / "disabled-source" / "SKILL.md").is_file())
+        self.assertEqual(snapshot.read_bytes(), expected_snapshot)
+        self.assertEqual(moved.read_bytes(), expected_source)
+
+    def test_read_only_attention_detects_load_path_recreated_after_completed_disable(self) -> None:
+        self.manager.publish(self.propose()["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        self.manager.disable_invalid_skills()
+        target = self.manager.skills / "testing-verification"
+        target.mkdir()
+        (target / "SKILL.md").write_text(skill_content())
+        with self.manager.store.transaction() as connection:
+            before = connection.total_changes
+            self.assertEqual(self.manager.invalid_skill_attention()[0]["kind"], "unmanaged")
+            self.assertEqual(connection.total_changes, before)
+        self.assertEqual((target / "SKILL.md").read_text(), skill_content())
 
     def test_package_hash_matches_legacy_binary_manifest(self) -> None:
         package = self.root / "hash-fixture"

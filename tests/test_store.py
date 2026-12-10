@@ -86,19 +86,95 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(sum(results), 1)
             self.assertEqual(store.transcript_count(), 1)
 
-    def test_transaction_rolls_back_partial_episode(self) -> None:
+    def test_fresh_schema_has_only_rule_and_usage_business_tables(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))
-            episode = {
-                "episode_id": "episode_a", "task_id": "task", "session_id": "session",
-                "harness": "codex", "project": "project", "outcome": "success",
-                "observations": [], "created_at": "2026-01-01T00:00:00Z",
-            }
+            with store.read() as connection:
+                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertTrue({"lessons", "usage_records"}.issubset(tables))
+            self.assertTrue({"episodes", "recalls", "evidence"}.isdisjoint(tables))
+            self.assertFalse((Path(directory) / "state.before-usage.db").exists())
+
+    @staticmethod
+    def lesson_record() -> dict:
+        return {
+            "lesson_id": "lesson_a", "statement": "Check test collection", "scope": {"when": "testing"},
+            "status": "provisional", "project": "project", "created_at": "2026-01-01T00:00:00Z",
+        }
+
+    @staticmethod
+    def usage_record(usage_id="usage_a", result="recalled") -> dict:
+        return {
+            "usage_id": usage_id, "lesson_id": "lesson_a", "task_id": "task", "session_id": "session",
+            "harness": "codex", "project": "project", "result": result,
+            "recalled_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-02T00:00:00Z",
+        }
+
+    def test_transaction_rolls_back_rule_and_usage_together(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
             with self.assertRaises(RuntimeError):
                 with store.transaction():
-                    store.insert_episode(episode)
+                    store.create_lesson(self.lesson_record())
+                    store.add_usage(self.usage_record())
                     raise RuntimeError("stop")
-            self.assertEqual(store.list_episodes(), [])
+            self.assertEqual(store.list_lessons(), [])
+            self.assertEqual(store.list_usage(), [])
+
+    def test_recall_history_is_retained_when_results_are_appended(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            store.create_lesson(self.lesson_record())
+            store.add_usage(self.usage_record())
+            store.add_usage(self.usage_record("usage_repeated"))
+            outcome = {
+                **self.usage_record("usage_helped", "helped"), "recall_id": "usage_a", "review_id": "review_a",
+                "reviewed_at": "2026-01-03T00:00:00Z", "outcome_source": "test",
+                "observation_summary": "4 passed", "created_at": "2026-01-03T00:00:00Z",
+            }
+            self.assertTrue(store.add_usage(outcome))
+            self.assertFalse(store.add_usage({**outcome, "usage_id": "usage_duplicate"}))
+            harmed = {**outcome, "usage_id": "usage_harmed", "result": "harmed", "review_id": "review_b"}
+            self.assertTrue(store.add_usage(harmed))
+            self.assertEqual(len(store.list_usage()), 4)
+            self.assertEqual(len(store.usage_for_session("session", recalled_only=True)), 2)
+            self.assertEqual(len(store.usage_for_lesson("lesson_a")), 4)
+            self.assertEqual(store.usage_for_review("review_a")[0]["result"], "helped")
+            self.assertEqual(store.get_usage("usage_a")["result"], "recalled")
+            self.assertIsNone(store.get_usage("usage_a")["review_id"])
+            self.assertFalse(store.get_usage("usage_harmed")["resolved"])
+            self.assertFalse(store.get_usage("usage_harmed")["resolved"])
+            self.assertFalse(store.get_usage("usage_helped")["resolved"])
+
+    def test_replacement_and_retry_metadata_survive_reopening(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = Store(root)
+            parent = self.lesson_record()
+            store.create_lesson(parent)
+            updated = store.get_lesson(parent["lesson_id"])
+            self.assertEqual(updated["repair_attempts"], 0)
+            updated.update({"status": "quarantined", "repair_attempts": 2, "repair_after": 1234.5, "repair_error": "deferred"})
+            store.save_lesson(updated)
+            child = {**parent, "lesson_id": "lesson_child", "replaces_lesson_id": parent["lesson_id"]}
+            self.assertTrue(store.create_lesson(child))
+            self.assertFalse(store.create_lesson({**child, "lesson_id": "lesson_duplicate"}))
+            reopened = Store(root)
+            self.assertEqual(reopened.get_lesson(parent["lesson_id"]), updated)
+            self.assertEqual(reopened.get_lesson("lesson_child")["replaces_lesson_id"], parent["lesson_id"])
+
+    def test_usage_requires_an_existing_rule_and_duplicate_writes_are_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.add_usage(self.usage_record())
+            store.create_lesson(self.lesson_record())
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                inserted = list(executor.map(lambda _: store.add_usage(self.usage_record()), range(6)))
+            self.assertEqual(sum(inserted), 1)
+            self.assertEqual(len(store.list_usage()), 1)
+            with self.assertRaises(KeyError):
+                store.get_usage("missing")
 
     def test_failure_backoff_and_reviewed_state(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

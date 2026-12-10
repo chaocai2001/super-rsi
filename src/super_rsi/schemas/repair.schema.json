@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://super-rsi.local/schemas/repair.schema.json",
+  "title": "Super-RSI Rule Repair Protocol",
+  "version": 1,
+  "type": "object",
+  "required": ["action", "reason"],
+  "properties": {
+    "action": {"enum": ["replace", "archive", "defer"]},
+    "reason": {"type": "string", "minLength": 1},
+    "replacement": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["statement", "scope"],
+          "properties": {
+            "statement": {"type": "string", "minLength": 1},
+            "scope": {
+              "type": "object", "required": ["when"],
+              "properties": {"when": {"type": "string", "minLength": 1}, "not_when": {"type": "string"}}
+            },
+            "required_capabilities": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"action": {"const": "replace"}}},
+      "then": {"required": ["replacement"], "properties": {"replacement": {"type": "object"}}},
+      "else": {"properties": {"replacement": {"type": "null"}}}
+    }
+  ]
+}

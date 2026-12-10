@@ -492,11 +492,14 @@ class SkillManager:
         with skill_lock(self.root):
             self._reconcile_publications()
             with self.store.transaction():
+                registry = self.store.registry().get("skills", {}).get(skill_name, {})
+                self._require_active_lessons(skill_name, registry.get("current_revision"))
+                if registry.get("state", "").startswith("disabl"):
+                    raise EvidenceError(f"skill is disabled; approve a new revision before export: {skill_name}")
                 source = self.skills / skill_name
                 source_hash = package_hash(source)
                 if not source_hash:
                     raise EvidenceError(f"published skill not found: {skill_name}")
-                registry = self.store.registry().get("skills", {}).get(skill_name, {})
                 if registry.get("package_hash") != source_hash:
                     raise EvidenceError("canonical skill differs from its published registry hash")
                 destination_root = destination or skill_root(harness)
@@ -556,7 +559,7 @@ class SkillManager:
                 for name, record in registry.get("skills", {}).items():
                     if not record.get("agent_created") or record.get("locked") or record.get("pinned"):
                         continue
-                    if record.get("state") == "archived":
+                    if record.get("state") == "archived" or record.get("state", "").startswith("disabl"):
                         continue
                     timestamp = record.get("last_used_at") or record["published_at"]
                     last_used = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
@@ -583,6 +586,8 @@ class SkillManager:
             with self.store.transaction():
                 registry = self.store.registry()
                 record = registry.get("skills", {}).get(skill_name)
+                if record:
+                    self._require_active_lessons(skill_name, record.get("current_revision"))
                 if not record or record.get("state") != "archived":
                     raise EvidenceError(f"skill is not archived: {skill_name}")
                 if (self.skills / skill_name).exists():
@@ -593,6 +598,275 @@ class SkillManager:
                 return self.store.update_skill(skill_name, {
                     "state": record["state"], "last_used_at": record["last_used_at"], "archived_at": None,
                 })
+
+    def _inactive_lesson_ids(self, revision_id: str | None) -> list[str]:
+        if not revision_id:
+            return []
+        revision = self.store.get_revision(revision_id)
+        inactive = []
+        for lesson_id in revision["lesson_ids"]:
+            try:
+                status = self.store.get_lesson(lesson_id)["status"]
+            except KeyError:
+                status = "missing"
+            if status in {"quarantined", "archived", "missing"}:
+                inactive.append(lesson_id)
+        return inactive
+
+    def _require_active_lessons(self, skill_name: str, revision_id: str | None) -> None:
+        inactive = self._inactive_lesson_ids(revision_id)
+        if inactive:
+            raise EvidenceError(f"skill references inactive lessons: {skill_name}: {', '.join(inactive)}")
+
+    def _invalid_skill_copies(self) -> tuple[list[dict], list[dict]]:
+        """Read each published copy's own revision, including stale exports."""
+        copies = []
+        attention = []
+        exports = self.store.exports()
+        for name, registry in self.store.registry().get("skills", {}).items():
+            locations = [{
+                "skill_name": name, "kind": "canonical", "key": name, "record": registry,
+                "revision_id": registry.get("current_revision"), "path": self.skills / name,
+                "expected_hash": registry.get("package_hash"),
+            }]
+            locations.extend({
+                "skill_name": name, "kind": "export", "key": key, "record": record,
+                "revision_id": record["revision_id"], "path": Path(record["destination"]),
+                "expected_hash": record["destination_hash"],
+            } for key, record in exports.items() if record["skill_name"] == name)
+            invalid_locations = []
+            for location in locations:
+                try:
+                    inactive = self._inactive_lesson_ids(location["revision_id"])
+                except KeyError as error:
+                    attention.append({
+                        "skill_name": name, "kind": "disable_error", "reason": str(error),
+                        "target": str(location["path"]), "lesson_ids": [],
+                    })
+                    continue
+                if inactive:
+                    invalid_locations.append({**location, "lesson_ids": inactive})
+            if not invalid_locations:
+                continue
+            if not registry.get("agent_created") or registry.get("locked") or registry.get("pinned"):
+                attention.append({
+                    "skill_name": name, "kind": "protected",
+                    "reason": "关联规则已停用；Skill 被锁定、固定或不是程序管理，需要人工处理",
+                    "lesson_ids": sorted({lesson_id for item in invalid_locations for lesson_id in item["lesson_ids"]}),
+                })
+                continue
+            copies.extend(invalid_locations)
+        return copies, attention
+
+    @staticmethod
+    def _copy_attention(copy: dict, kind: str, reason: str) -> dict:
+        return {
+            "skill_name": copy["skill_name"], "kind": kind, "reason": reason,
+            "target": str(copy["path"]), "lesson_ids": copy["lesson_ids"],
+        }
+
+    def invalid_skill_attention(self) -> list[dict]:
+        """Report protected or modified invalid packages without changing state."""
+        copies, attention = self._invalid_skill_copies()
+        for copy in copies:
+            try:
+                actual = package_hash(copy["path"])
+                snapshot = self._disable_snapshot(copy)
+                changed_source = self._changed_retained_source(copy, snapshot)
+            except OSError as error:
+                attention.append(self._copy_attention(copy, "disable_error", str(error)))
+                continue
+            if changed_source is not None:
+                item = self._copy_attention(copy, "unmanaged", "停用后保留的源包被修改，需要处理")
+                item["preserved_source"] = str(changed_source)
+                attention.append(item)
+            elif self._copy_modified(copy, actual):
+                attention.append(self._copy_attention(copy, "unmanaged", "关联规则已停用；文件有手工修改，已保留"))
+            elif copy["record"].get("state") in {"disabled", "disabled_with_unmanaged_changes"} and (
+                copy["path"].exists() or copy["path"].is_symlink()
+            ):
+                attention.append(self._copy_attention(copy, "unmanaged", "Skill 加载路径曾被重新创建或手工干预，仍需处理"))
+            elif self._disable_tombstone(copy, snapshot).exists() or copy["record"].get("state") == "disabling":
+                attention.append(self._copy_attention(copy, "disable_error", "Skill 停用尚未完成，后台需要恢复"))
+        return attention
+
+    @staticmethod
+    def _copy_modified(copy: dict, actual: str | None) -> bool:
+        target = copy["path"]
+        return target.is_symlink() or (
+            target.exists() and (not target.is_dir() or actual != copy["expected_hash"])
+        )
+
+    def _disable_snapshot(self, copy: dict) -> Path:
+        identity = "canonical" if copy["kind"] == "canonical" else "export-" + content_hash(copy["key"])[:20]
+        return self.archive / ".disabled-snapshots" / copy["skill_name"] / copy["revision_id"] / identity
+
+    def _set_copy_state(self, copy: dict, state: str) -> bool:
+        if copy["record"].get("state") == state:
+            return False
+        if copy["kind"] == "canonical":
+            self.store.update_skill(copy["key"], {"state": state})
+        else:
+            self.store.save_export(copy["key"], {**copy["record"], "state": state})
+        copy["record"] = {**copy["record"], "state": state}
+        return True
+
+    def _prepare_disable(self, copy: dict, snapshot: Path) -> None:
+        expected = copy["expected_hash"]
+        if snapshot.exists():
+            if package_hash(snapshot) != expected:
+                raise EvidenceError("Skill 停用备份有未知修改，拒绝覆盖")
+        else:
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            staged = Path(tempfile.mkdtemp(prefix=f".{snapshot.name}.stage-", dir=snapshot.parent))
+            try:
+                shutil.copytree(copy["path"], staged, dirs_exist_ok=True)
+                sync_package(staged)
+                if package_hash(staged) != expected:
+                    raise EvidenceError("Skill 在创建停用备份时被修改")
+                staged.rename(snapshot)
+            finally:
+                if staged.exists():
+                    shutil.rmtree(staged)
+        sync_package(snapshot)
+        for directory in (snapshot.parent, snapshot.parent.parent, snapshot.parent.parent.parent, self.archive, self.root):
+            sync_directory(directory)
+        # This intent must commit before moving files: SQLite cannot roll them back.
+        self._set_copy_state(copy, "disabling")
+
+    def _disable_tombstone(self, copy: dict, snapshot: Path) -> Path:
+        target = copy["path"]
+        return target.parent / f".{target.name}.disabled-{content_hash(str(snapshot))[:20]}"
+
+    def _moved_source_root(self, copy: dict) -> Path:
+        return self.archive / ".disabled-sources" / copy["skill_name"] / copy["revision_id"]
+
+    def _retained_sources(self, copy: dict, snapshot: Path) -> list[Path]:
+        tombstone = self._disable_tombstone(copy, snapshot)
+        sources = [tombstone] if tombstone.exists() or tombstone.is_symlink() else []
+        root = self._moved_source_root(copy)
+        if root.is_dir():
+            sources.extend(sorted(root.glob(snapshot.name + "-*")))
+        return sources
+
+    def _changed_retained_source(self, copy: dict, snapshot: Path) -> Path | None:
+        for source in self._retained_sources(copy, snapshot):
+            if source.is_symlink() or package_hash(source) != copy["expected_hash"]:
+                return source
+        return None
+
+    def _preserve_retained_change(self, copy: dict, source: Path) -> dict:
+        target = copy["path"]
+        restored = False
+        if not target.exists() and not target.is_symlink():
+            try:
+                original_parent = source.parent
+                source.rename(target)
+                restored = True
+                sync_directory(original_parent)
+                sync_directory(target.parent)
+            except OSError:
+                # A cross-device restore must not copy then delete bytes an editor may still hold.
+                pass
+        self._set_copy_state(copy, "disabled_with_unmanaged_changes")
+        item = self._copy_attention(copy, "unmanaged", "停用期间或停用后的源包被修改，已保留")
+        item["preserved_source"] = str(target if restored else source)
+        return item
+
+    def _archive_retained_source(self, copy: dict, source: Path, snapshot: Path) -> None:
+        root = self._moved_source_root(copy)
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / (snapshot.name + "-" + new_id("source"))
+        # Rename the original, never copy-and-delete it: an editor can write through an open descriptor.
+        source.rename(destination)
+        sync_directory(source.parent)
+        for directory in (root, root.parent, root.parent.parent, self.archive, self.root):
+            sync_directory(directory)
+
+    def _finish_disable(self, copy: dict, snapshot: Path) -> dict | None:
+        target = copy["path"]
+        expected = copy["expected_hash"]
+        if package_hash(snapshot) != expected:
+            raise EvidenceError("Skill 停用备份丢失或被修改")
+        changed_source = self._changed_retained_source(copy, snapshot)
+        if changed_source is not None:
+            return self._preserve_retained_change(copy, changed_source)
+        actual = package_hash(target)
+        if self._copy_modified(copy, actual):
+            self._set_copy_state(copy, "disabled_with_unmanaged_changes")
+            return self._copy_attention(copy, "unmanaged", "Skill 在停用前被手工修改，已保留")
+        tombstone = self._disable_tombstone(copy, snapshot)
+        if actual is not None:
+            if tombstone.exists():
+                self._archive_retained_source(copy, tombstone, snapshot)
+            target.rename(tombstone)
+            sync_directory(target.parent)
+        changed_source = self._changed_retained_source(copy, snapshot)
+        if changed_source is not None:
+            return self._preserve_retained_change(copy, changed_source)
+        self._set_copy_state(copy, "disabled")
+        # Metadata may commit while an editor modifies the moved source or recreates the load path.
+        changed_source = self._changed_retained_source(copy, snapshot)
+        if changed_source is not None:
+            return self._preserve_retained_change(copy, changed_source)
+        if target.exists() or target.is_symlink():
+            self._set_copy_state(copy, "disabled_with_unmanaged_changes")
+            return self._copy_attention(copy, "unmanaged", "Skill 原加载路径在停用期间被重新创建，已保留")
+        if tombstone.exists():
+            self._archive_retained_source(copy, tombstone, snapshot)
+        changed_source = self._changed_retained_source(copy, snapshot)
+        if changed_source is not None:
+            return self._preserve_retained_change(copy, changed_source)
+        if target.exists() or target.is_symlink():
+            self._set_copy_state(copy, "disabled_with_unmanaged_changes")
+            return self._copy_attention(copy, "unmanaged", "Skill 原加载路径在归档期间被重新创建，已保留")
+        return None
+
+    def disable_invalid_skills(self) -> dict:
+        """Durably stop unmodified copies of invalid rules, preserving recoverable bytes."""
+        with self.store.read() as connection:
+            if connection.in_transaction:
+                raise EvidenceError("Skill 停用必须在独立数据库事务外执行")
+        changed = []
+        with skill_lock(self.root):
+            reconciliation_error = None
+            try:
+                self._reconcile_publications()
+            except (EvidenceError, OSError) as error:
+                reconciliation_error = {
+                    "skill_name": "publication", "kind": "disable_error",
+                    "reason": str(error), "lesson_ids": [],
+                }
+            copies, attention = self._invalid_skill_copies()
+            if reconciliation_error:
+                attention.append(reconciliation_error)
+            for copy in copies:
+                target = copy["path"]
+                initial_state = copy["record"].get("state")
+                try:
+                    actual = package_hash(target)
+                    if self._copy_modified(copy, actual):
+                        self._set_copy_state(copy, "disabled_with_unmanaged_changes")
+                        attention.append(self._copy_attention(copy, "unmanaged", "关联规则已停用；文件有手工修改，已保留"))
+                    elif actual is None and initial_state != "disabling" and not self._retained_sources(copy, self._disable_snapshot(copy)):
+                        self._set_copy_state(copy, "disabled")
+                    else:
+                        snapshot = self._disable_snapshot(copy)
+                        if actual is not None and initial_state != "disabling":
+                            self._prepare_disable(copy, snapshot)
+                        item = self._finish_disable(copy, snapshot)
+                        if item:
+                            attention.append(item)
+                    if copy["record"].get("state") != initial_state or (actual is not None and not target.exists()):
+                        changed.append({
+                            "skill_name": copy["skill_name"], "copy": copy["key"],
+                            "state": copy["record"]["state"], "target": str(target),
+                        })
+                except (EvidenceError, OSError) as error:
+                    item = self._copy_attention(copy, "disable_error", str(error))
+                    item["preserved_sources"] = [str(path) for path in self._retained_sources(copy, self._disable_snapshot(copy))]
+                    attention.append(item)
+        return {"changed": changed, "attention": attention}
 
     def _archive_exports(self, skill_name: str) -> None:
         exports = self.store.exports()

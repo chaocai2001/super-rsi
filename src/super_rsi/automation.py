@@ -20,7 +20,8 @@ from .adapters.kimi import KimiAdapter
 from .engine import LearningEngine
 from .ingest import HarnessIngest
 from .review import review_with_failover, run_review_worker, transcript_from_event
-from .schema import EvidenceError, ValidationError
+from .repair import repair_with_failover, run_repair_worker, validate_repair_response
+from .schema import EXTERNAL_SOURCES, EvidenceError, ValidationError
 from .skills import DEFAULT_SKILL_ROOTS, SkillManager, skill_root
 from .store import Store
 from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, read_json, utc_now
@@ -225,7 +226,45 @@ def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
             "command": f"super-rsi draft {undrafted[0]['lesson_id']} --skill-name <class-level-name>",
             "reason": f"{len(undrafted)} 条 stable lesson 可以生成 Skill 候选",
         })
+    quarantined = []
+    for lesson in lessons:
+        if lesson["status"] != "quarantined":
+            continue
+        harms = [
+            item for item in engine.store.usage_for_lesson(lesson["lesson_id"])
+            if item["result"] == "harmed" and not item["resolved"] and item["outcome_source"] in EXTERNAL_SOURCES
+        ]
+        reason = harms[-1]["observation_summary"] if harms else "规则存在未解决的外部反例"
+        quarantined.append({
+            "lesson_id": lesson["lesson_id"], "reason": reason,
+            "repair_attempts": lesson.get("repair_attempts", 0),
+            "repair_after": lesson.get("repair_after", 0), "repair_error": lesson.get("repair_error"),
+        })
+        attempts = lesson.get("repair_attempts", 0)
+        exhausted = attempts >= 3
+        repair_error = lesson.get("repair_error")
+        if repair_error:
+            reason += f"；修订错误：{repair_error}"
+        actions.append({
+            "command": f"super-rsi revise {lesson['lesson_id']} --data @replacement.json" if exhausted else "super-rsi auto",
+            "reason": (
+                f"规则已隔离：{reason}；自动修订失败三次，需要人工修订或 archive-lesson"
+                if exhausted else f"规则已隔离：{reason}；自动修订等待退避" if lesson.get("repair_after", 0) > now
+                else f"规则已隔离：{reason}；等待自动修订"
+            ),
+        })
+    blocked_candidates = []
+    ready_candidates = []
     for candidate in candidates:
+        invalid = [lesson_id for lesson_id in candidate["lesson_ids"] if engine.store.get_lesson(lesson_id)["status"] != "stable"]
+        if invalid:
+            blocked_candidates.append({"revision_id": candidate["revision_id"], "lesson_ids": invalid})
+            actions.append({
+                "command": "super-rsi next --json",
+                "reason": f"{candidate['skill_name']} 候选引用未验证或已停用规则，不能批准；需在替代规则 stable 后重建候选",
+            })
+            continue
+        ready_candidates.append(candidate)
         needs_eval = any(path.startswith("scripts/") for path in candidate.get("files", {})) and not candidate.get("eval_report_id")
         actions.append({
             "command": (
@@ -234,13 +273,24 @@ def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
             ),
             "reason": f"{candidate['skill_name']} 等待评测" if needs_eval else f"{candidate['skill_name']} 等待人工批准",
         })
+    skill_attention = manager.invalid_skill_attention()
+    for item in skill_attention:
+        command = (
+            f"super-rsi protect {shlex.quote(item['skill_name'])} --no-locked --no-pinned"
+            if item.get("kind") == "protected" else "super-rsi next --json"
+        )
+        actions.append({"command": command, "reason": item["reason"]})
+
     if not actions:
         actions.append({"command": "super-rsi auto", "reason": "暂无人工事项；可检查是否有新经验"})
     return {
         "pending_reviews": len(pending),
         "failed_reviews": failed,
         "stable_lessons": len(stable),
-        "pending_approvals": len(candidates),
+        "pending_approvals": len(ready_candidates),
+        "quarantined_lessons": quarantined,
+        "blocked_candidates": blocked_candidates,
+        "skill_attention": skill_attention,
         "actions": actions,
     }
 
@@ -301,7 +351,7 @@ def _select_pending_reviews(
 
 def _review_pending(
     engine: LearningEngine, events: list[dict], primary_adapter, fallback_adapters: list,
-    timeout: int, reviewer, unavailable_reviewers: dict[str, str],
+    timeout: int, reviewer, unavailable_reviewers: dict[str, str], skill_stop=None,
 ) -> tuple[list[dict], list[dict]]:
     reviews = []
     errors = []
@@ -310,7 +360,7 @@ def _review_pending(
         attempts = []
         try:
             transcript = transcript_from_event(event)
-            recalls = engine.store.recalls_for_session(transcript.session_id)
+            recalls = engine.store.usage_for_session(transcript.session_id, recalled_only=True)
             review, used_reviewer, attempts = review_with_failover(
                 [primary_adapter, *fallback_adapters], transcript,
                 recalls=recalls, timeout=timeout, reviewer=reviewer, unavailable=unavailable_reviewers,
@@ -318,10 +368,12 @@ def _review_pending(
             applied = engine.apply_review(
                 review, event["event_id"], transcript.source, transcript.cwd,
             )
+            if skill_stop is not None:
+                skill_stop()
             lesson = applied.get("lesson")
             reviews.append({
                 "event_id": event["event_id"],
-                "episode_id": applied["episode"]["episode_id"],
+                "review_id": applied["review_id"],
                 "lesson_id": lesson["lesson_id"] if lesson else None,
                 "applications": len(applied.get("applications", [])),
                 "reviewer": used_reviewer,
@@ -337,6 +389,46 @@ def _review_pending(
             })
             engine.store.mark_review_failure(event["event_id"], str(error), time.time() + 3600, utc_now())
     return reviews, errors
+
+
+def _repair_one(engine: LearningEngine, adapters: list, repairer, unavailable: dict[str, str]) -> dict:
+    result = {"attempted": 0, "repaired": [], "archived": [], "errors": []}
+    lesson = engine.next_repair()
+    if lesson is None or not adapters:
+        return result
+    lesson_id = lesson["lesson_id"]
+    result["attempted"] = 1
+    attempts = []
+    used_reviewer = adapters[0].name if adapters else None
+    try:
+        response, used_reviewer, attempts = repair_with_failover(
+            adapters, lesson, engine.store.usage_for_lesson(lesson_id),
+            timeout=60, repairer=repairer, unavailable=unavailable,
+        )
+        validate_repair_response(response)
+        if response["action"] == "defer":
+            # A deliberate uncertainty result is not a service failure, but still backs off.
+            engine.record_repair_failure(lesson_id, response["reason"])
+            return result
+        applied = engine.apply_repair(lesson_id, response)
+        entry = {"lesson_id": lesson_id, "reviewer": used_reviewer, "attempts": attempts}
+        if applied["action"] == "replace":
+            entry["replacement_id"] = applied["lesson"]["lesson_id"]
+            entry["already_revised"] = applied.get("already_revised", False)
+            result["repaired"].append(entry)
+        else:
+            entry["already_applied"] = applied.get("already_applied", False)
+            result["archived"].append(entry)
+    except (RuntimeError, ValueError, KeyError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        if isinstance(error, (ValidationError, EvidenceError, KeyError)) and attempts:
+            attempts[-1] = {**attempts[-1], "status": "invalid", "error": str(error)}
+        engine.record_repair_failure(lesson_id, str(error))
+        result["errors"].append({
+            "lesson_id": lesson_id, "error": str(error),
+            "reviewer": getattr(error, "reviewer", used_reviewer),
+            "attempts": getattr(error, "attempts", attempts),
+        })
+    return result
 
 
 def _notify_next_actions(root: Path, next_result: dict, dry_run: bool, notifier) -> dict:
@@ -364,11 +456,12 @@ def run_auto(
     session_id: str | None = None,
     review_adapter=None,
     fallback_adapters: list | None = None,
+    repairer=run_repair_worker,
 ) -> dict:
     options = {
         "max_reviews": max_reviews, "idle_seconds": idle_seconds, "dry_run": dry_run,
         "timeout": timeout, "reviewer": reviewer, "notifier": notifier, "session_id": session_id,
-        "review_adapter": review_adapter, "fallback_adapters": fallback_adapters,
+        "review_adapter": review_adapter, "fallback_adapters": fallback_adapters, "repairer": repairer,
     }
     if dry_run:
         with preview_home(engine.store.root) as root:
@@ -441,13 +534,29 @@ def _run_auto(
     session_id: str | None = None,
     review_adapter=None,
     fallback_adapters: list | None = None,
+    repairer=run_repair_worker,
 ) -> dict:
     workspace = workspace.resolve() if workspace else None
     results = []
     unavailable_reviewers: dict[str, str] = {}
     fallbacks = fallback_adapters or []
     lock = nullcontext() if dry_run else auto_lock(engine.store.root)
+    skill_stops = {"changed": [], "attention": [], "errors": []}
+    repairs = {"attempted": 0, "repaired": [], "archived": [], "errors": []}
+    def stop_invalid_skills():
+        try:
+            outcome = manager.disable_invalid_skills()
+            for key in ("changed", "attention"):
+                for item in outcome.get(key, []):
+                    if item not in skill_stops[key]:
+                        skill_stops[key].append(item)
+        except (RuntimeError, ValueError, KeyError, OSError, sqlite3.Error) as error:
+            message = {"error": str(error)}
+            if message not in skill_stops["errors"]:
+                skill_stops["errors"].append(message)
     with lock:
+        if not dry_run:
+            stop_invalid_skills()
         for name, adapter in adapters.items():
             synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
             pending, backoff = _select_pending_reviews(
@@ -455,7 +564,7 @@ def _run_auto(
             )
             primary = review_adapter or adapter
             reviews, errors = ([], []) if dry_run else _review_pending(
-                engine, pending, primary, fallbacks, timeout, reviewer, unavailable_reviewers,
+                engine, pending, primary, fallbacks, timeout, reviewer, unavailable_reviewers, stop_invalid_skills,
             )
             results.append({
                 "source": name,
@@ -468,6 +577,10 @@ def _run_auto(
                 "reviews": reviews,
                 "errors": errors,
             })
+        if not dry_run:
+            primary = review_adapter or next(iter(adapters.values()), None)
+            repairs = _repair_one(engine, [primary, *fallbacks] if primary else fallbacks, repairer, unavailable_reviewers)
+            stop_invalid_skills()
         curated = {"changed": []} if dry_run else manager.curate()
         next_result = next_actions(engine, manager)
         notification = _notify_next_actions(engine.store.root, next_result, dry_run, notifier)
@@ -478,7 +591,12 @@ def _run_auto(
         "curated": curated["changed"],
         "next": next_result,
         "notification": notification,
-        "status": "degraded" if any(item["errors"] for item in results) else "ok",
+        "repairs": repairs,
+        "skill_stops": skill_stops,
+        "status": "degraded" if (
+            any(item["errors"] for item in results) or repairs["errors"] or skill_stops["errors"]
+            or any(item.get("kind") == "disable_error" for item in skill_stops["attention"])
+        ) else "ok",
     }
 
 
