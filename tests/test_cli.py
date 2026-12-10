@@ -170,6 +170,46 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertFalse((home / "skills" / "testing-verification").exists())
             self.assertNotIn("supermemory_ready", call("doctor", "--json"))
 
+    def test_dry_run_commands_do_not_create_a_new_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "not-created"
+            sessions = root / "sessions"
+            write_rollout(sessions / "preview.jsonl", root, "preview", "1 passed")
+            args = build_parser().parse_args([
+                "--home", str(home), "--codex-sessions", str(sessions),
+                "auto", "--source", "codex", "--dry-run", "--idle-seconds", "0",
+            ])
+            result = run(args)
+            self.assertEqual(result["sources"][0]["synced"], 1)
+            self.assertEqual(result["sources"][0]["pending"], 1)
+            self.assertFalse(home.exists())
+            args = build_parser().parse_args([
+                "--home", str(home), "setup", "--harness", "claude", "--dry-run",
+            ])
+            result = run(args)
+            self.assertTrue(result["dry_run"])
+            self.assertFalse(home.exists())
+
+    def test_dry_run_uses_saved_configuration_without_changing_existing_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            config = {"sources": ["codex"], "reviewer": "codex", "fallback_reviewers": ["kimi"]}
+            (home / "setup.json").write_text(json.dumps(config))
+            sessions = root / "sessions"
+            write_rollout(sessions / "preview.jsonl", root, "preview", "1 passed")
+            before = {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+            args = build_parser().parse_args([
+                "--home", str(home), "--codex-sessions", str(sessions), "auto", "--dry-run", "--idle-seconds", "0",
+            ])
+            result = run(args)
+            self.assertEqual(result["sources"][0]["reviewer"], "codex")
+            self.assertEqual(result["sources"][0]["fallback_reviewers"], ["kimi"])
+            self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()})
+            self.assertFalse((home / "state.db").exists())
+
     def test_auto_default_timeout_is_ten_minutes(self) -> None:
         args = build_parser().parse_args(["auto"])
         self.assertEqual(args.timeout_seconds, 600)

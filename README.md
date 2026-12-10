@@ -80,6 +80,14 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 备用评审成功时，该日志只标记一次已评审，记录实际评审者和尝试过程；成功切换本身不计为批次失败。全部不可用时，日志保持待评审，并沿用 1 小时退避后重试。备用配置不代表备用 CLI 当前可用。
 
+预览本轮同步和待评审数量：
+
+```bash
+.venv/bin/super-rsi auto --dry-run
+```
+
+预览使用临时数据库快照，不推进真实游标、不调用评审者，也不整理 Skill 或发送通知。`backoff` 只计算仍在重试退避中的记录，不包含因为本轮数量限制而延后的记录。
+
 查看真正需要注意的事项：
 
 ```bash
@@ -179,7 +187,9 @@ stable 必须同时满足：
   --source kimi --data @held-out-cases.json --allow-execution
 ```
 
-评测在隔离临时目录中比较 baseline/candidate，并自动把报告关联到候选。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+评测在隔离临时目录中比较 baseline/candidate，候选侧使用包含脚本、引用和资源的完整包快照，并自动把报告关联到候选。报告记录 `candidate_hash`，关联和发布时核对包哈希；候选修改后需要重新创建并评测。旧报告缺少包哈希时不能授权脚本发布。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+
+发布和回滚会先保存并同步快照，再提交操作意图，最后替换文件并提交元数据。真实写操作会在文件锁内恢复未完成的操作；遇到未知的人工修改时拒绝覆盖。
 
 人工改写并脱敏 stable Lesson 后，可公开为 user 级副本：
 
@@ -209,6 +219,7 @@ stable 必须同时满足：
 ```text
 ~/.super-rsi/
   state.db                 # 日志、经验、召回、证据及发布元数据
+  skills.lock              # Skill 文件变更与恢复的进程锁
   notifications.json       # 系统通知去重状态
   skills/                  # canonical Skill
   candidates/              # 待审批候选
@@ -219,6 +230,7 @@ stable 必须同时满足：
 
 - 原始 transcript、工具结果和 worker 输出都是不可信输入。
 - 日志片段与游标原子提交，评审结果与 reviewed 标记原子提交。
+- 新的项目私有经验按项目区分身份；既有 Lesson ID 与引用保留，历史跨项目的事后观察不支撑私有经验稳定化。
 - 自动学习只生成 Episode、Lesson 和 Evidence，不自动发布 Skill。
 - 跨项目公开、发布、脚本评测、回滚和强制覆盖保留人工边界。
 - 自动生成的脚本没有隐式执行权限。

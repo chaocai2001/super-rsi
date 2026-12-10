@@ -6,11 +6,13 @@ import os
 import plistlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
 import tomllib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from .adapters.codex import CodexAdapter
@@ -19,16 +21,11 @@ from .engine import LearningEngine
 from .ingest import HarnessIngest
 from .review import review_with_failover, run_review_worker, transcript_from_event
 from .schema import EvidenceError, ValidationError
-from .skills import SkillManager
+from .skills import DEFAULT_SKILL_ROOTS, SkillManager, skill_root
 from .store import Store
 from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, read_json, utc_now
 
-SKILL_ROOTS = {
-    "kimi": Path(os.environ.get("KIMI_CODE_HOME") or Path.home() / ".kimi-code") / "skills",
-    "codex": Path.home() / ".codex" / "skills",
-    "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "skills",
-    "opencode": Path.home() / ".config" / "opencode" / "skills",
-}
+SKILL_ROOTS = DEFAULT_SKILL_ROOTS
 LEARNING_SOURCES = ("kimi", "codex")
 
 
@@ -43,9 +40,9 @@ def local_cli_ready(name: str) -> bool:
 def detect_local_harnesses(home: Path | None = None) -> list[str]:
     home = home or Path.home()
     directories = {
-        "kimi": [home / ".kimi-code"],
+        "kimi": [Path(os.environ.get("KIMI_CODE_HOME") or home / ".kimi-code")],
         "codex": [home / ".codex"],
-        "claude": [home / ".claude"],
+        "claude": [Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")],
         "opencode": [home / ".config" / "opencode", home / ".local" / "share" / "opencode"],
     }
     return [
@@ -124,7 +121,7 @@ def install_session_hooks(root: Path, selected: list[str], dry_run: bool) -> lis
     actions = []
     for name in selected:
         filename = "config.toml" if name == "kimi" else "hooks.json"
-        target = SKILL_ROOTS[name].parent / filename
+        target = skill_root(name).parent / filename
         install = install_kimi_session_hook if name == "kimi" else install_codex_session_hook
         changed = install(root, target, dry_run)
         actions.append({
@@ -170,7 +167,7 @@ def doctor(root: Path) -> dict:
         executable = adapter.review_command("")[0]
         cli_ready = bool(shutil.which(executable) or Path(executable).exists())
         session_root = adapter.home / "sessions" if name == "kimi" else adapter.sessions_dir
-        skills_ready = (SKILL_ROOTS[name] / "super-rsi" / "SKILL.md").is_file()
+        skills_ready = (skill_root(name) / "super-rsi" / "SKILL.md").is_file()
         checks.append({
             "harness": name,
             "cli_ready": cli_ready,
@@ -179,7 +176,7 @@ def doctor(root: Path) -> dict:
             "executable": executable,
         })
     for name in ("claude", "opencode"):
-        config_dir = Path.home() / ".claude" if name == "claude" else Path.home() / ".config" / "opencode"
+        config_dir = skill_root(name).parent
         sessions_ready = config_dir.exists() or (
             name == "opencode" and (Path.home() / ".local" / "share" / "opencode").exists()
         )
@@ -187,7 +184,7 @@ def doctor(root: Path) -> dict:
             "harness": name,
             "cli_ready": local_cli_ready(name),
             "sessions_ready": sessions_ready,
-            "skills_installed": (SKILL_ROOTS[name] / "super-rsi" / "SKILL.md").is_file(),
+            "skills_installed": (skill_root(name) / "super-rsi" / "SKILL.md").is_file(),
             "executable": shutil.which(name) or name,
         })
     failures = Store(root).recent_failures()
@@ -280,7 +277,7 @@ def notify_actions(root: Path, actions: list[dict], runner=subprocess.run) -> di
 
 def _select_pending_reviews(
     store: Store, source: str, session_id: str | None, idle_seconds: int, max_reviews: int,
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[dict], int]:
     now = time.time()
     idle_events = []
     for event in store.pending_transcripts():
@@ -298,7 +295,8 @@ def _select_pending_reviews(
                 pass
         idle_events.append(event)
     ready = [event for event in idle_events if event["retry_after"] <= now]
-    return idle_events, ready[:max_reviews]
+    backoff = len(idle_events) - len(ready)
+    return ready[:max_reviews], backoff
 
 
 def _review_pending(
@@ -367,14 +365,92 @@ def run_auto(
     review_adapter=None,
     fallback_adapters: list | None = None,
 ) -> dict:
+    options = {
+        "max_reviews": max_reviews, "idle_seconds": idle_seconds, "dry_run": dry_run,
+        "timeout": timeout, "reviewer": reviewer, "notifier": notifier, "session_id": session_id,
+        "review_adapter": review_adapter, "fallback_adapters": fallback_adapters,
+    }
+    if dry_run:
+        with preview_home(engine.store.root) as root:
+            preview_engine = LearningEngine(root)
+            preview_manager = SkillManager(root, preview_engine)
+            return _run_auto(preview_engine, preview_manager, adapters, workspace, **options)
+    return _run_auto(engine, manager, adapters, workspace, **options)
+
+
+@contextmanager
+def preview_home(root: Path):
+    """Preview against a consistent SQLite snapshot without changing the real home."""
+    with tempfile.TemporaryDirectory(prefix="super-rsi-preview-") as directory:
+        preview = Path(directory)
+        database = root / "state.db"
+        if database.is_file():
+            # Opening a live WAL database can update its shared-memory reader marks,
+            # even in read-only mode. Back up an isolated copy instead.
+            with tempfile.TemporaryDirectory(dir=preview, prefix="snapshot-") as snapshot:
+                copied = _copy_database_snapshot(database, Path(snapshot))
+                with closing(sqlite3.connect(copied.as_uri() + "?mode=ro", uri=True)) as source:
+                    with closing(sqlite3.connect(preview / "state.db")) as destination:
+                        source.backup(destination)
+        config = root / "setup.json"
+        if config.is_file():
+            shutil.copyfile(config, preview / "setup.json")
+        yield preview
+
+
+def _copy_database_snapshot(database: Path, destination: Path) -> Path:
+    files = (database, database.with_name(database.name + "-wal"))
+
+    def versions() -> list[tuple | None]:
+        result = []
+        for path in files:
+            try:
+                stat = path.stat()
+                result.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            except FileNotFoundError:
+                result.append(None)
+        return result
+
+    for _ in range(3):
+        before = versions()
+        try:
+            for path, version in zip(files, before):
+                target = destination / path.name
+                if version is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    shutil.copyfile(path, target)
+        except FileNotFoundError:
+            continue
+        if before == versions():
+            return destination / database.name
+    raise EvidenceError("database changed during preview snapshot; retry when learning is idle")
+
+
+def _run_auto(
+    engine: LearningEngine,
+    manager: SkillManager,
+    adapters: dict,
+    workspace: Path | None,
+    max_reviews: int = 5,
+    idle_seconds: int = 600,
+    dry_run: bool = False,
+    timeout: int = 600,
+    reviewer=run_review_worker,
+    notifier=notify_actions,
+    session_id: str | None = None,
+    review_adapter=None,
+    fallback_adapters: list | None = None,
+) -> dict:
     workspace = workspace.resolve() if workspace else None
     results = []
     unavailable_reviewers: dict[str, str] = {}
     fallbacks = fallback_adapters or []
-    with auto_lock(engine.store.root):
+    lock = nullcontext() if dry_run else auto_lock(engine.store.root)
+    with lock:
         for name, adapter in adapters.items():
             synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
-            all_pending, pending = _select_pending_reviews(
+            pending, backoff = _select_pending_reviews(
                 engine.store, name, session_id, idle_seconds, max_reviews,
             )
             primary = review_adapter or adapter
@@ -387,12 +463,12 @@ def run_auto(
                 "fallback_reviewers": list(dict.fromkeys(item.name for item in fallbacks)),
                 "synced": len(synced),
                 "pending": len(pending),
-                "backoff": len(all_pending) - len(pending),
+                "backoff": backoff,
                 "reviewed": len(reviews),
                 "reviews": reviews,
                 "errors": errors,
             })
-        curated = manager.curate()
+        curated = {"changed": []} if dry_run else manager.curate()
         next_result = next_actions(engine, manager)
         notification = _notify_next_actions(engine.store.root, next_result, dry_run, notifier)
     return {
@@ -451,13 +527,13 @@ def setup(
     fallback_reviewers = list(dict.fromkeys(fallback_reviewers))
     if not dry_run and not force:
         for name in selected:
-            target = SKILL_ROOTS[name] / "super-rsi"
+            target = skill_root(name) / "super-rsi"
             if target.exists():
                 raise EvidenceError(f"refusing to overwrite {target}; use --force")
     actions = []
     for name in selected:
         source = project_root / "skills" / "super-rsi"
-        target = SKILL_ROOTS[name] / "super-rsi"
+        target = skill_root(name) / "super-rsi"
         actions.append({"action": "install_skill", "harness": name, "target": str(target)})
         if not dry_run:
             if target.exists():

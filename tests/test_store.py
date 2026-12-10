@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from super_rsi.store import Store
 
@@ -23,6 +25,15 @@ def transcript_event(event_id="event_1", offset=0):
 
 
 class StoreTest(unittest.TestCase):
+    def test_initialization_closes_its_schema_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            connection = sqlite3.connect(root / "state.db")
+            with mock.patch.object(Store, "_connect", return_value=connection):
+                Store(root)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
     def test_skill_update_preserves_other_rows_and_skips_unchanged_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))

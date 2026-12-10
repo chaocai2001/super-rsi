@@ -29,9 +29,12 @@ def mutation(method):
     return synchronized
 
 
-def lesson_fingerprint(statement: str, scope: dict[str, Any]) -> str:
+def lesson_fingerprint(statement: str, scope: dict[str, Any], *, project: str | None = None) -> str:
     normalized = re.sub(r"\s+", " ", statement.strip().lower())
-    return "lesson_" + content_hash(normalized + canonical_json(scope))[:20]
+    identity = normalized + canonical_json(scope)
+    if project is not None:
+        identity = canonical_json({"project": project, "lesson": identity})
+    return "lesson_" + content_hash(identity)[:20]
 
 
 @dataclass
@@ -46,7 +49,6 @@ class ValidatedApplication:
 class PreparedReview:
     episode: dict[str, Any]
     candidate: dict[str, Any] | None
-    lesson_id: str | None
     applications: list[ValidatedApplication]
 
 
@@ -59,6 +61,12 @@ def calculate_lesson_status(lesson: dict[str, Any], evidence: list[dict[str, Any
     unresolved_harm = False
     for item in evidence:
         if item["outcome_source"] not in EXTERNAL_SOURCES:
+            continue
+        if (
+            item["result"] == "observed"
+            and lesson.get("privacy_scope", "project") == "project"
+            and item["episode_project"] != lesson.get("project")
+        ):
             continue
         if item["result"] in {"observed", "helped"}:
             supporting_sessions.add(item["episode_session_id"])
@@ -139,16 +147,16 @@ class LearningEngine:
         if review_event_id:
             existing = self.store.get_episode_by_source(review_event_id)
             if existing:
-                return self._review_result(existing, review, True)
+                return self._review_result(existing, True)
         prepared = self._prepare_review(review, review_event_id, harness, project)
         with self.store.transaction():
             if review_event_id:
                 existing = self.store.get_episode_by_source(review_event_id)
                 if existing:
-                    return self._review_result(existing, review, True)
+                    return self._review_result(existing, True)
             self._commit_review(prepared, review_event_id)
         episode = self.store.get_episode(prepared.episode["episode_id"])
-        return self._review_result(episode, review)
+        return self._review_result(episode)
 
     def _prepare_review(
         self,
@@ -196,7 +204,6 @@ class LearningEngine:
         }
         validate_episode(episode)
         candidate = review.get("lesson")
-        lesson_id = None
         if candidate:
             if not isinstance(candidate, dict) or not isinstance(candidate.get("statement"), str):
                 raise ValidationError("lesson statement must be a string")
@@ -205,7 +212,7 @@ class LearningEngine:
             ):
                 raise ValidationError("required_capabilities must be a list of strings")
             self._observation_at(candidate, observations, required=False)
-            lesson_id = lesson_fingerprint(candidate["statement"], candidate["scope"])
+            lesson_id = lesson_fingerprint(candidate["statement"], candidate["scope"], project=project)
             validate_lesson({
                 "lesson_id": lesson_id,
                 "statement": candidate["statement"],
@@ -234,13 +241,16 @@ class LearningEngine:
                 result=application["result"],
                 observation=observation,
             ))
-        return PreparedReview(episode, candidate, lesson_id, applications)
+        return PreparedReview(episode, candidate, applications)
 
     def _commit_review(self, prepared: PreparedReview, review_event_id: str | None) -> None:
         """Persist the complete review inside the caller's transaction."""
         episode = prepared.episode
         candidate = prepared.candidate
-        lesson_id = prepared.lesson_id
+        lesson_id = self._candidate_lesson_id(candidate, episode["project"]) if candidate else None
+        for application in prepared.applications:
+            if self.store.get_lesson(application.lesson_id)["status"] == "archived":
+                raise EvidenceError(f"archived lesson cannot be applied: {application.lesson_id}")
         self.store.insert_episode(episode)
         touched = set()
         if candidate:
@@ -285,6 +295,15 @@ class LearningEngine:
         if review_event_id:
             self.store.mark_reviewed(review_event_id, episode["created_at"])
 
+    def _candidate_lesson_id(self, candidate: dict[str, Any], project: str) -> str:
+        statement, scope = candidate["statement"], candidate["scope"]
+        scoped_id = lesson_fingerprint(statement, scope, project=project)
+        legacy_id = lesson_fingerprint(statement, scope)
+        for lesson_id in (scoped_id, legacy_id):
+            if self.store.project_lesson(lesson_id, project) is not None:
+                return lesson_id
+        return scoped_id
+
     @staticmethod
     def _observation_at(record, observations, required: bool = True) -> dict[str, Any] | None:
         index = record.get("observation_index")
@@ -314,12 +333,12 @@ class LearningEngine:
             raise EvidenceError("worker attempted to apply a lesson that was not recalled by this session")
         return matches[-1]
 
-    def _review_result(self, episode, review, already_applied: bool = False) -> dict[str, Any]:
-        lesson = None
-        if review.get("lesson"):
-            candidate = review["lesson"]
-            lesson = self.store.get_lesson(lesson_fingerprint(candidate["statement"], candidate["scope"]))
+    def _review_result(self, episode, already_applied: bool = False) -> dict[str, Any]:
         evidence = self.store.evidence_for_episode(episode["episode_id"])
+        lesson = None
+        observed = next((item for item in evidence if item["result"] == "observed"), None)
+        if observed:
+            lesson = self.store.get_lesson(observed["lesson_id"])
         return {
             "episode": episode,
             "lesson": lesson,
@@ -341,6 +360,7 @@ class LearningEngine:
         lesson = self.store.get_lesson(lesson_id)
         validate_lesson({**lesson, "scope": scope})
         lesson["scope"] = scope
+        self.store.save_lesson(lesson)
         self.store.resolve_counterexamples(lesson_id)
         self._refresh_status(lesson_id)
         return self.store.get_lesson(lesson_id)
@@ -366,7 +386,7 @@ class LearningEngine:
         assert_public_text(statement, source_project)
         assert_public_text(canonical_json(scope), source_project)
         public_id = lesson_fingerprint(statement, scope)
-        if public_id == lesson_id:
+        if public_id == lesson_fingerprint(source["statement"], source["scope"]):
             raise EvidenceError("public lesson must be rewritten into a project-independent form")
         if self.store.lesson_exists(public_id):
             public = self.store.get_lesson(public_id)

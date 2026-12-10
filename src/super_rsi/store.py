@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -143,7 +143,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = root / "state.db"
         self._local = threading.local()
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
             connection.executescript(SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
@@ -371,6 +371,15 @@ class Store:
             row = self._one(connection, "SELECT * FROM lessons WHERE lesson_id = ?", (lesson_id,))
         if row is None:
             raise KeyError(f"lesson not found: {lesson_id}")
+        return self._decode(row, ("scope", "required_capabilities"))
+
+    def project_lesson(self, lesson_id: str, project: str) -> dict[str, Any] | None:
+        with self.read() as connection:
+            row = self._one(
+                connection,
+                "SELECT * FROM lessons WHERE lesson_id = ? AND privacy_scope = 'project' AND project = ?",
+                (lesson_id, project),
+            )
         return self._decode(row, ("scope", "required_capabilities"))
 
     def list_lessons(self) -> list[dict[str, Any]]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import os
 import plistlib
 import tempfile
@@ -353,6 +354,99 @@ class AutomationTest(unittest.TestCase):
             result = run_auto(engine, manager, {}, None, idle_seconds=0, notifier=notifier)
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["notification"]["status"], "failed")
+
+    def test_dry_run_previews_eligible_logs_without_any_home_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            engine = LearningEngine(home)
+            manager = SkillManager(home, engine)
+            adapter = CodexAdapter(root / "sessions")
+            write_rollout(root / "sessions" / "session-preview.jsonl", root, "session-preview")
+            (home / "setup.json").write_text('{"notifications": true}')
+            engine.store.save_transcript({
+                "event_id": "existing_pending", "source": "codex", "start_offset": 0, "end_offset": 100,
+                "created_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "source": "codex", "source_file": str(root / "retired.jsonl"), "session_id": "old-session",
+                    "turns": [{"role": "user", "text": "previous task"}],
+                },
+            })
+            stale = home / "skills" / "stale"
+            stale.mkdir(parents=True)
+            (stale / "SKILL.md").write_text("preserve this stale skill")
+            engine.store.write_registry({"skills": {"stale": {
+                "state": "active", "agent_created": True,
+                "last_used_at": "2020-01-01T00:00:00Z", "published_at": "2020-01-01T00:00:00Z",
+            }}})
+            engine.store.save_revision({
+                "revision_id": "revision_pending", "skill_name": "pending", "lesson_ids": [],
+                "content": "pending", "status": "publishing", "candidate_hash": "candidate-hash",
+                "after_hash": "candidate-hash", "created_at": "2026-01-01T00:00:00Z",
+            })
+            before = {
+                path.relative_to(home): sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                for path in home.rglob("*")
+            }
+            reviewer = mock.Mock(side_effect=AssertionError("preview must not review"))
+            notifier = mock.Mock(side_effect=AssertionError("preview must not notify"))
+            with mock.patch.object(SkillManager, "curate", side_effect=AssertionError("preview must not curate")):
+                result = run_auto(
+                    engine, manager, {"codex": adapter}, None, idle_seconds=0,
+                    dry_run=True, reviewer=reviewer, notifier=notifier,
+                )
+            after = {
+                path.relative_to(home): sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                for path in home.rglob("*")
+            }
+            self.assertEqual(before, after)
+            self.assertEqual(result["sources"][0]["synced"], 1)
+            self.assertEqual(result["sources"][0]["pending"], 2)
+            self.assertEqual(result["next"]["pending_reviews"], 2)
+            self.assertEqual(result["sources"][0]["reviewed"], 0)
+            self.assertEqual(result["curated"], [])
+            self.assertEqual(result["notification"]["status"], "disabled")
+            self.assertFalse((home / "auto.lock").exists())
+            reviewer.assert_not_called()
+            notifier.assert_not_called()
+
+    def test_review_limit_does_not_count_eligible_items_as_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = LearningEngine(root / "home")
+            manager = SkillManager(root / "home", engine)
+            adapter = CodexAdapter(root / "sessions")
+            for index in range(8):
+                write_rollout(root / "sessions" / f"session-{index}.jsonl", root, f"session-{index}")
+            reviewer = lambda adapter, transcript, **kwargs: {
+                "task_id": transcript.session_id, "session_id": transcript.session_id, "outcome": "success",
+                "observations": [], "applications": [], "lesson": None,
+            }
+            result = run_auto(
+                engine, manager, {"codex": adapter}, None, idle_seconds=0,
+                max_reviews=5, reviewer=reviewer,
+            )
+            source = result["sources"][0]
+            self.assertEqual(source["reviewed"], 5)
+            self.assertEqual(source["pending"], 5)
+            self.assertEqual(source["backoff"], 0)
+            self.assertEqual(result["next"]["pending_reviews"], 3)
+
+    def test_setup_and_doctor_use_custom_configuration_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kimi = root / "custom-kimi"
+            claude = root / "custom-claude"
+            with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(kimi), "CLAUDE_CONFIG_DIR": str(claude)}):
+                result = setup(root / "home", Path(__file__).parents[1], root, ["kimi", "claude"])
+                targets = {item["harness"]: item["target"] for item in result["actions"] if item["action"] == "install_skill"}
+                self.assertEqual(targets["kimi"], str(kimi / "skills" / "super-rsi"))
+                self.assertEqual(targets["claude"], str(claude / "skills" / "super-rsi"))
+                self.assertTrue((kimi / "config.toml").is_file())
+                checks = {item["harness"]: item for item in doctor(root / "home")["checks"]}
+                self.assertTrue(checks["kimi"]["skills_installed"])
+                self.assertTrue(checks["claude"]["skills_installed"])
+                self.assertTrue(checks["claude"]["sessions_ready"])
 
     def test_detects_all_supported_local_harnesses(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

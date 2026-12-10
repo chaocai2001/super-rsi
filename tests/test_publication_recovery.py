@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import test_skills as fixtures
+from super_rsi.engine import LearningEngine
+from super_rsi.schema import EvidenceError
+from super_rsi.skills import SkillManager, package_hash, skill_lock
+
+# Exit instead of raising: exception cleanup must not hide crash consistency bugs.
+CRASH_WORKER = r'''
+import os, sys
+from pathlib import Path
+from super_rsi.engine import LearningEngine
+from super_rsi.skills import SkillManager
+root, revision_id, operation, phase = sys.argv[1:]
+manager = SkillManager(Path(root), LearningEngine(Path(root)))
+if phase == "intent":
+    original = manager._record_publication_intent
+    def record(revision):
+        original(revision)
+        os._exit(73)
+    manager._record_publication_intent = record
+elif phase == "gap":
+    original = Path.rename
+    def rename(path, target):
+        result = original(path, target)
+        if path == manager.skills / "testing-verification":
+            os._exit(73)
+        return result
+    Path.rename = rename
+elif phase == "installed":
+    manager._complete_publication = lambda revision: os._exit(73)
+elif phase == "metadata":
+    manager.store.update_skill = lambda *args, **kwargs: os._exit(73)
+getattr(manager, operation)(revision_id, "reviewer")
+'''
+
+
+class PublicationRecoveryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = fixtures.SkillManagerTest()
+        self.fixture.setUp()
+        self.root = self.fixture.root
+        self.manager = self.fixture.manager
+
+    def tearDown(self) -> None:
+        self.fixture.tearDown()
+
+    def crash(self, revision_id: str, operation: str, phase: str) -> dict:
+        completed = subprocess.run(
+            [sys.executable, "-c", CRASH_WORKER, str(self.root), revision_id, operation, phase],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(completed.returncode, 73, completed.stderr)
+        pending = [revision for revision in self.manager.store.list_revisions() if revision["status"] == "publishing"]
+        self.assertEqual(len(pending), 1)
+        return pending[0]
+
+    def scenario(self, kind: str) -> tuple[dict, str, str | None, str | None]:
+        candidate = self.fixture.propose()
+        if kind == "new":
+            return candidate, "publish", None, candidate["candidate_hash"]
+        first = self.manager.publish(candidate["revision_id"], "reviewer")
+        if kind == "remove":
+            return first, "rollback", first["after_hash"], None
+        second = self.fixture.propose("Updated procedure", first["after_hash"])
+        if kind == "update":
+            return second, "publish", first["after_hash"], second["candidate_hash"]
+        second = self.manager.publish(second["revision_id"], "reviewer")
+        return second, "rollback", second["after_hash"], first["after_hash"]
+
+    def test_crashes_recover_publish_update_restore_and_removal(self) -> None:
+        for kind in ("new", "update", "restore", "remove"):
+            for phase in ("intent", "gap", "installed", "metadata"):
+                if kind == "new" and phase == "gap":
+                    continue  # A new package has no active directory to move aside.
+                with self.subTest(kind=kind, phase=phase):
+                    self.fixture.tearDown()
+                    self.fixture.setUp()
+                    self.root = self.fixture.root
+                    self.manager = self.fixture.manager
+                    original, operation, base_hash, after_hash = self.scenario(kind)
+                    intent = self.crash(original["revision_id"], operation, phase)
+                    snapshot = self.manager.blobs / intent["revision_id"]
+                    self.assertTrue((snapshot / "before").is_dir())
+                    self.assertTrue((snapshot / "after").is_dir())
+                    recovered = SkillManager(self.root, LearningEngine(self.root))
+                    recovered.recover_publications()
+                    completed = phase in {"installed", "metadata"} or (kind == "remove" and phase == "gap")
+                    status = "published" if completed else "cancelled" if operation == "rollback" else "candidate"
+                    saved = recovered.store.get_revision(intent["revision_id"])
+                    self.assertEqual(saved["status"], status)
+                    expected_hash = after_hash if completed else base_hash
+                    self.assertEqual(package_hash(recovered.skills / "testing-verification"), expected_hash)
+                    registry = recovered.store.registry()["skills"].get("testing-verification")
+                    if completed:
+                        self.assertEqual(registry["current_revision"], intent["revision_id"])
+                        self.assertEqual(registry["package_hash"], after_hash)
+                        if operation == "rollback":
+                            self.assertEqual(recovered.store.get_revision(original["revision_id"])["status"], "rolled_back")
+                            with self.assertRaises(EvidenceError):
+                                recovered.rollback(original["revision_id"], "reviewer")
+                    elif registry:
+                        self.assertEqual(registry["package_hash"], base_hash)
+                    self.assertFalse(recovered._publication_backup(intent).exists())
+                    recovered.recover_publications()  # Recovery itself is idempotent.
+                    self.assertEqual(recovered.store.get_revision(intent["revision_id"])["status"], status)
+
+    def test_recovery_preserves_unknown_active_changes(self) -> None:
+        candidate = self.fixture.propose()
+        intent = self.crash(candidate["revision_id"], "publish", "installed")
+        target = self.manager.skills / "testing-verification" / "SKILL.md"
+        target.write_text("manual change")
+        with self.assertRaisesRegex(EvidenceError, "unknown package state"):
+            self.manager.recover_publications()
+        self.assertEqual(target.read_text(), "manual change")
+        self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "publishing")
+
+    def test_skill_writes_wait_for_the_shared_file_lock(self) -> None:
+        candidate = self.fixture.propose()
+        marker = self.root / "ready"
+        script = r'''
+import sys
+from pathlib import Path
+from super_rsi.engine import LearningEngine
+from super_rsi.skills import SkillManager
+root, revision_id = sys.argv[1:]
+manager = SkillManager(Path(root), LearningEngine(Path(root)))
+(Path(root) / "ready").write_text("ready")
+manager.publish(revision_id, "reviewer")
+'''
+        with skill_lock(self.root):
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(self.root), candidate["revision_id"]],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists())
+                self.assertIsNone(process.poll())
+                self.assertEqual(self.manager.store.get_revision(candidate["revision_id"])["status"], "candidate")
+            except BaseException:
+                process.kill()
+                process.communicate(timeout=5)
+                raise
+        _, error = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, error)
+        self.assertEqual(self.manager.store.get_revision(candidate["revision_id"])["status"], "published")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,7 +11,10 @@ from typing import Any
 from . import __version__
 from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
-from .automation import detect_local_harnesses, doctor, launch_session_end, next_actions, run_auto, setup
+from .automation import (
+    _run_auto, detect_local_harnesses, doctor, launch_session_end, next_actions,
+    preview_home, run_auto, setup,
+)
 from .engine import LearningEngine
 from .evaluation import EvaluationRunner
 from .migration import migrate
@@ -131,10 +134,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run(args: argparse.Namespace) -> Any:
-    root = Path(args.home)
+def _run_auto_command(args: argparse.Namespace, root: Path) -> dict:
+    config_path = root / "setup.json"
+    config = read_json(config_path) if config_path.is_file() else {}
+    selected = args.source or config.get("sources") or ["kimi", "codex"]
+    reviewer = args.reviewer or config.get("reviewer")
+    if reviewer is not None and reviewer not in ("kimi", "codex"):
+        raise ValidationError(f"unsupported reviewer: {reviewer}")
+    fallbacks = args.fallback_reviewers if args.fallback_reviewers is not None else config.get("fallback_reviewers", [])
+    if not isinstance(fallbacks, list) or any(name not in ("kimi", "codex") for name in fallbacks):
+        raise ValidationError("fallback reviewers must be a list of supported harnesses")
+    fallbacks = list(dict.fromkeys(fallbacks))
+    adapters = {
+        "kimi": KimiAdapter(Path(args.kimi_home) if args.kimi_home else None),
+        "codex": CodexAdapter(Path(args.codex_sessions) if args.codex_sessions else None),
+    }
     engine = LearningEngine(root)
     manager = SkillManager(root, engine)
+    runner = _run_auto if args.dry_run else run_auto
+    return runner(
+        engine, manager, {name: adapters[name] for name in selected}, args.workspace,
+        max_reviews=args.max_reviews, idle_seconds=args.idle_seconds, dry_run=args.dry_run,
+        timeout=args.timeout_seconds, session_id=args.session_id,
+        review_adapter=adapters[reviewer] if reviewer else None,
+        fallback_adapters=[adapters[name] for name in fallbacks],
+    )
+
+
+def run(args: argparse.Namespace) -> Any:
+    root = Path(args.home)
     command = args.command
     if command == "setup":
         return setup(
@@ -143,6 +171,13 @@ def run(args: argparse.Namespace) -> Any:
             reviewer=args.reviewer,
             fallback_reviewers=args.fallback_reviewers,
         )
+    if command == "auto":
+        if args.dry_run:
+            with preview_home(root) as preview:
+                return _run_auto_command(args, preview)
+        return _run_auto_command(args, root)
+    engine = LearningEngine(root)
+    manager = SkillManager(root, engine)
     if command == "doctor":
         return doctor(root)
     if command == "next":
@@ -157,28 +192,6 @@ def run(args: argparse.Namespace) -> Any:
         }
     if command == "migrate":
         return migrate(args.source_home, root)
-    if command == "auto":
-        config_path = root / "setup.json"
-        config = read_json(config_path) if config_path.is_file() else {}
-        selected = args.source or config.get("sources") or ["kimi", "codex"]
-        reviewer = args.reviewer or config.get("reviewer")
-        if reviewer is not None and reviewer not in ("kimi", "codex"):
-            raise ValidationError(f"unsupported reviewer: {reviewer}")
-        fallbacks = args.fallback_reviewers if args.fallback_reviewers is not None else config.get("fallback_reviewers", [])
-        if not isinstance(fallbacks, list) or any(name not in ("kimi", "codex") for name in fallbacks):
-            raise ValidationError("fallback reviewers must be a list of supported harnesses")
-        fallbacks = list(dict.fromkeys(fallbacks))
-        adapters = {
-            "kimi": KimiAdapter(Path(args.kimi_home) if args.kimi_home else None),
-            "codex": CodexAdapter(Path(args.codex_sessions) if args.codex_sessions else None),
-        }
-        return run_auto(
-            engine, manager, {name: adapters[name] for name in selected}, args.workspace,
-            max_reviews=args.max_reviews, idle_seconds=args.idle_seconds, dry_run=args.dry_run,
-            timeout=args.timeout_seconds, session_id=args.session_id,
-            review_adapter=adapters[reviewer] if reviewer else None,
-            fallback_adapters=[adapters[name] for name in fallbacks],
-        )
     if command == "session-end":
         return launch_session_end(root, args.source, json_data(args.data))
     if command == "recall":
