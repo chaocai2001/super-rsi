@@ -36,6 +36,24 @@ def write_rollout(path: Path, workspace: Path, session: str) -> None:
 
 
 class AutomationTest(unittest.TestCase):
+    def test_harmless_reviews_only_run_initial_skill_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = CodexAdapter(root / "sessions")
+            for session in ("session-a", "session-b"):
+                write_rollout(root / "sessions" / f"{session}.jsonl", root, session)
+            def reviewer(adapter, transcript, **kwargs):
+                return {
+                    "task_id": transcript.session_id, "session_id": transcript.session_id,
+                    "applications": [], "lesson": None,
+                }
+            with mock.patch.object(SkillManager, "disable_invalid_skills", return_value={
+                "changed": [], "attention": [],
+            }) as stop:
+                result = run_auto(root / "home", {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(result["sources"][0]["reviewed"], 2)
+            stop.assert_called_once_with(None)
+
     def test_invalid_backup_identity_preserves_failover_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -53,7 +71,7 @@ class AutomationTest(unittest.TestCase):
                 }
 
             result = run_auto(
-                engine, manager, {"codex": codex}, None, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": codex}, None, idle_seconds=0, reviewer=reviewer,
                 fallback_adapters=[KimiAdapter(root / "kimi")],
             )
             error = result["sources"][0]["errors"][0]
@@ -78,7 +96,7 @@ class AutomationTest(unittest.TestCase):
                 }
 
             result = run_auto(
-                engine, manager, {"codex": codex}, None, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": codex}, None, idle_seconds=0, reviewer=reviewer,
                 fallback_adapters=[KimiAdapter(root / "kimi")],
             )
             self.assertEqual(calls, ["codex"])
@@ -114,7 +132,7 @@ class AutomationTest(unittest.TestCase):
                 }
 
             result = run_auto(
-                engine, manager, {"kimi": KimiAdapter(root / "kimi"), "codex": codex}, None,
+                engine.store.root, {"kimi": KimiAdapter(root / "kimi"), "codex": codex}, None,
                 idle_seconds=0, reviewer=reviewer, review_adapter=codex,
             )
             self.assertEqual(calls, [("codex", "kimi", "kimi-session")])
@@ -150,12 +168,12 @@ class AutomationTest(unittest.TestCase):
                 }
 
             result = run_auto(
-                engine, manager, {"codex": adapter}, workspace,
+                engine.store.root, {"codex": adapter}, workspace,
                 idle_seconds=0, reviewer=reviewer,
             )
             self.assertEqual(result["sources"][0]["reviewed"], 1)
             repeated = run_auto(
-                engine, manager, {"codex": adapter}, workspace,
+                engine.store.root, {"codex": adapter}, workspace,
                 idle_seconds=0, reviewer=reviewer,
             )
             self.assertEqual(repeated["sources"][0]["reviewed"], 0)
@@ -182,7 +200,7 @@ class AutomationTest(unittest.TestCase):
                     },
                 }
 
-            result = run_auto(engine, manager, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
+            result = run_auto(engine.store.root, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
             self.assertEqual(result["sources"][0]["synced"], 2)
             self.assertEqual(result["sources"][0]["reviewed"], 2)
             self.assertEqual(
@@ -211,7 +229,7 @@ class AutomationTest(unittest.TestCase):
                 }
 
             result = run_auto(
-                engine, manager, {"codex": adapter}, None,
+                engine.store.root, {"codex": adapter}, None,
                 idle_seconds=0, reviewer=reviewer, session_id="session-ended",
             )
             self.assertEqual(result["sources"][0]["synced"], 1)
@@ -233,11 +251,11 @@ class AutomationTest(unittest.TestCase):
                 raise RuntimeError("gateway unavailable")
 
             first = run_auto(
-                engine, manager, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
             )
             self.assertEqual(len(first["sources"][0]["errors"]), 1)
             second = run_auto(
-                engine, manager, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
             )
             self.assertEqual(second["sources"][0]["pending"], 0)
             self.assertEqual(second["sources"][0]["backoff"], 1)
@@ -255,7 +273,7 @@ class AutomationTest(unittest.TestCase):
             write_rollout(rollout, root, "session-active")
             called = []
             result = run_auto(
-                engine, manager, {"codex": adapter}, root,
+                engine.store.root, {"codex": adapter}, root,
                 idle_seconds=600, dry_run=True,
                 reviewer=lambda *args, **kwargs: called.append(args),
             )
@@ -280,7 +298,7 @@ class AutomationTest(unittest.TestCase):
             })
             called = []
             result = run_auto(
-                engine, manager, {"codex": adapter}, None,
+                engine.store.root, {"codex": adapter}, None,
                 idle_seconds=600, reviewer=lambda *args, **kwargs: called.append(args),
             )
             self.assertEqual(result["sources"][0]["synced"], 0)
@@ -342,7 +360,7 @@ class AutomationTest(unittest.TestCase):
                 calls.append((notification_root, actions))
                 return {"status": "sent", "actions": 1}
 
-            result = run_auto(engine, manager, {}, None, idle_seconds=0, notifier=notifier)
+            result = run_auto(engine.store.root, {}, None, idle_seconds=0, notifier=notifier)
             self.assertEqual(result["notification"]["status"], "sent")
             self.assertEqual(calls[0][0], home)
             self.assertTrue(calls[0][1][0]["command"].startswith("super-rsi draft"))
@@ -358,7 +376,7 @@ class AutomationTest(unittest.TestCase):
             def notifier(notification_root, actions):
                 raise RuntimeError("notification unavailable")
 
-            result = run_auto(engine, manager, {}, None, idle_seconds=0, notifier=notifier)
+            result = run_auto(engine.store.root, {}, None, idle_seconds=0, notifier=notifier)
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["notification"]["status"], "failed")
 
@@ -382,10 +400,6 @@ class AutomationTest(unittest.TestCase):
             stale = home / "skills" / "stale"
             stale.mkdir(parents=True)
             (stale / "SKILL.md").write_text("preserve this stale skill")
-            engine.store.write_registry({"skills": {"stale": {
-                "state": "active", "agent_created": True,
-                "last_used_at": "2020-01-01T00:00:00Z", "published_at": "2020-01-01T00:00:00Z",
-            }}})
             engine.store.save_revision({
                 "revision_id": "revision_pending", "skill_name": "pending", "lesson_ids": [],
                 "content": "pending", "status": "publishing", "candidate_hash": "candidate-hash",
@@ -397,9 +411,9 @@ class AutomationTest(unittest.TestCase):
             }
             reviewer = mock.Mock(side_effect=AssertionError("preview must not review"))
             notifier = mock.Mock(side_effect=AssertionError("preview must not notify"))
-            with mock.patch.object(SkillManager, "curate", side_effect=AssertionError("preview must not curate")):
+            with mock.patch.object(SkillManager, "disable_invalid_skills", side_effect=AssertionError("preview must not stop skills")):
                 result = run_auto(
-                    engine, manager, {"codex": adapter}, None, idle_seconds=0,
+                    engine.store.root, {"codex": adapter}, None, idle_seconds=0,
                     dry_run=True, reviewer=reviewer, notifier=notifier,
                 )
             after = {
@@ -411,7 +425,6 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(result["sources"][0]["pending"], 2)
             self.assertEqual(result["next"]["pending_reviews"], 2)
             self.assertEqual(result["sources"][0]["reviewed"], 0)
-            self.assertEqual(result["curated"], [])
             self.assertEqual(result["notification"]["status"], "disabled")
             self.assertFalse((home / "auto.lock").exists())
             reviewer.assert_not_called()
@@ -430,7 +443,7 @@ class AutomationTest(unittest.TestCase):
                 "applications": [], "lesson": None,
             }
             result = run_auto(
-                engine, manager, {"codex": adapter}, None, idle_seconds=0,
+                engine.store.root, {"codex": adapter}, None, idle_seconds=0,
                 max_reviews=5, reviewer=reviewer,
             )
             source = result["sources"][0]

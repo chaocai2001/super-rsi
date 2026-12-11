@@ -12,12 +12,10 @@ from . import __version__
 from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
 from .automation import (
-    _run_auto, detect_local_harnesses, doctor, launch_session_end, next_actions,
-    preview_home, run_auto, setup,
+    detect_local_harnesses, doctor, launch_session_end, next_actions, run_auto, setup,
 )
 from .engine import LearningEngine
 from .evaluation import EvaluationRunner
-from .migration import migrate
 from .schema import EvidenceError, ValidationError
 from .skills import SkillManager
 from .util import read_json
@@ -106,8 +104,6 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("archive-lesson", help="Stop recalling a rule while preserving its history")
     command.add_argument("lesson_id")
     command.add_argument("--reason")
-    command = commands.add_parser("migrate", help="Import a legacy JSON home without changing it")
-    command.add_argument("--from", dest="source_home", type=Path, required=True)
     command = commands.add_parser("draft")
     command.add_argument("lesson_id")
     command.add_argument("--skill-name", required=True)
@@ -136,8 +132,6 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("skill_name")
     command.add_argument("--locked", action=argparse.BooleanOptionalAction, default=None)
     command.add_argument("--pinned", action=argparse.BooleanOptionalAction, default=None)
-    command = commands.add_parser("restore")
-    command.add_argument("skill_name")
     return parser
 
 
@@ -156,11 +150,8 @@ def _run_auto_command(args: argparse.Namespace, root: Path) -> dict:
         "kimi": KimiAdapter(Path(args.kimi_home) if args.kimi_home else None),
         "codex": CodexAdapter(Path(args.codex_sessions) if args.codex_sessions else None),
     }
-    engine = LearningEngine(root)
-    manager = SkillManager(root, engine)
-    runner = _run_auto if args.dry_run else run_auto
-    return runner(
-        engine, manager, {name: adapters[name] for name in selected}, args.workspace,
+    return run_auto(
+        root, {name: adapters[name] for name in selected}, args.workspace,
         max_reviews=args.max_reviews, idle_seconds=args.idle_seconds, dry_run=args.dry_run,
         timeout=args.timeout_seconds, session_id=args.session_id,
         review_adapter=adapters[reviewer] if reviewer else None,
@@ -179,9 +170,6 @@ def run(args: argparse.Namespace) -> Any:
             fallback_reviewers=args.fallback_reviewers,
         )
     if command == "auto":
-        if args.dry_run:
-            with preview_home(root) as preview:
-                return _run_auto_command(args, preview)
         return _run_auto_command(args, root)
     engine = LearningEngine(root)
     manager = SkillManager(root, engine)
@@ -197,8 +185,6 @@ def run(args: argparse.Namespace) -> Any:
             "skills": engine.store.registry()["skills"],
             "transcripts": engine.store.transcript_count(),
         }
-    if command == "migrate":
-        return migrate(args.source_home, root)
     if command == "session-end":
         return launch_session_end(root, args.source, json_data(args.data))
     if command == "recall":
@@ -209,11 +195,11 @@ def run(args: argparse.Namespace) -> Any:
         )
     if command == "revise":
         result = engine.revise(args.lesson_id, json_data(args.data), project=args.project)
-        result["skill_stops"] = manager.disable_invalid_skills()
+        result["skill_stops"] = manager.disable_invalid_skills({args.lesson_id})
         return result
     if command == "archive-lesson":
         lesson = engine.archive(args.lesson_id, args.reason)
-        return {"lesson": lesson, "skill_stops": manager.disable_invalid_skills()}
+        return {"lesson": lesson, "skill_stops": manager.disable_invalid_skills({args.lesson_id})}
     if command == "draft":
         return manager.draft(args.lesson_id, args.skill_name)
     if command == "approve":
@@ -233,8 +219,6 @@ def run(args: argparse.Namespace) -> Any:
         return manager.rollback(args.revision_id, args.approved_by)
     if command == "protect":
         return manager.set_protection(args.skill_name, locked=args.locked, pinned=args.pinned)
-    if command == "restore":
-        return manager.restore(args.skill_name)
     raise ValueError(f"unknown command: {command}")
 
 

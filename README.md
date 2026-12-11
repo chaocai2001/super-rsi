@@ -1,25 +1,118 @@
 # Super-RSI
 
-跨 harness 的 agent 经验学习系统：从真实任务日志生成经验，在相似任务中召回，并把经过外部验证的经验可选地发布为可移植、可回滚的 Agent Skill。
+跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-Super-RSI 不训练模型、不修改权重，也不要求用户维护手工预测记录。默认流程只有：
+可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
-```text
-Kimi/Codex 日志 → LLM 评审 → Lesson + UsageRecord → 相似任务召回
+## 日志 → Lesson → Skill：一分钟看懂
+
+| 名称 | 类比人类学习 | 在程序中是什么 |
+|---|---|---|
+| 日志 | 今天的经历 | Kimi/Codex 的对话、工具调用、测试结果等原始材料 |
+| `Lesson` | “下次遇到这种情况，可以这样做” | 带适用边界的规则：`statement`、`scope.when/not_when`、项目、能力要求和可信状态 |
+| `UsageRecord` | 每次练习与反馈的记录 | 关联 Lesson 和 session/task，保存召回时间、结果、来源与摘要 |
+| Skill | 练熟后整理的操作指南 | `SKILL.md` 及可选脚本、参考资料；保留来源 Lesson 和发布版本，可导出给不同 harness |
+
+0.6.0 的学习业务对象只有 **Lesson + UsageRecord**；日志队列、处理进度和 Skill 发布版本另作为运行与发布数据保存。
+
+```mermaid
+flowchart TD
+    H["Harness 日志<br/>Kimi / Codex 的任务经历"]
+    R["LLM 复盘<br/>提炼规则和适用边界"]
+    P["Lesson：provisional<br/>待验证的经验"]
+    V["后续独立任务中召回、实践<br/>追加 UsageRecord，保留每次反馈"]
+    E{"代码核验<br/>外部证据与规则状态"}
+    S["Lesson：stable<br/>已满足外部证据要求"]
+    Q["Lesson：quarantined<br/>立即隔离，停止召回"]
+    F["修订规则或收窄 scope<br/>LLM 自动建议 / 人工 revise"]
+    N["旧 Lesson 归档，创建新版 provisional<br/>replaces_lesson_id 关联旧版"]
+    X["Lesson：archived<br/>停止召回，保留完整历史"]
+    D["生成 Skill 候选<br/>draft"]
+    A["人工审批、发布与导出<br/>含脚本的候选先评测"]
+    K["Skill<br/>可供 Harness 加载的操作指南"]
+    H --> R --> P --> V --> E
+    E -->|证据达标| S
+    S --> D --> A --> K
+    E -->|证据不足，继续积累| V
+    S -->|后续任务继续检验| V
+    E -->|未解决的外部 harmed| Q
+    Q --> F
+    F -->|替代建议通过校验| N
+    N -->|新版重新验证，旧证据不转移| V
+    F -->|失败或暂无法判断，保持隔离| Q
+    F -->|确认无法修复| X
+    E -->|连续三个独立 session 的外部 no_effect| X
 ```
 
-0.5.0 的持久业务模型只有两类对象：经验规则与召回/验证历史。任务前召回和后续结果都写入 UsageRecord；程序根据这些历史计算可信状态、隔离错误规则并自动修订，评测、审批、导出和回滚仍是可选发布能力。
+主线从 Harness 日志走向 Skill，中间根据反馈持续验证、隔离和修订 Lesson。修订创建新版本，旧版归档，新版重新验证；失败时保持隔离，按重试限额处理。`no_effect` 归档还要求窗口内没有 `helped`。关联旧规则的 Skill 会按保护条件停用，详见下方生命周期。
 
-## 两个业务对象
+主线分为三步：
 
-| 对象 | 保存什么 | 作用 |
+1. **从经历提炼经验。** 后台读取结束或静默的会话，LLM 判断是否有值得复用的做法，生成带 scope 的 Lesson，同时记录这次观察。每条日志不一定都会产生规则。
+2. **通过实践验证经验。** Agent 在新任务开始前调用 `recall`，取回相关规则并记录召回；任务后的日志评审再追加“有帮助、有害、无效果或未知”的反馈。只有外部证据达标，Lesson 才成为 stable。
+3. **把可靠经验整理成 Skill。** stable Lesson 可以生成候选，经过人工审批后发布和导出。Lesson 本身已可召回使用，发布 Skill 是可选步骤。
+
+**LLM 负责理解和提出建议，代码负责记账与执行门控。** LLM 读取日志、判断旧规则的使用结果，也为隔离规则提出修订；关键词召回、身份与时间校验、状态计算和发布检查由确定性代码完成。LLM 不能直接指定 stable 或批准 Skill。
+
+例如，一次测试显示“命令成功退出，但收集了 0 个测试”，系统可以总结：**验证测试时，应同时检查退出码和测试收集数量**，并限定“项目预期包含测试时适用”。这只是待验证经验；后续独立会话在任务前召回它，实际发现了漏测问题，外部证据达标后才成为 stable，再可整理为测试验证 Skill。若后续外部结果表明它在某类任务中有害，就隔离旧规则，并尝试收窄 scope。
+
+## 关键对象的生命周期
+
+### 日志：经历如何进入学习流程
+
+日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，退避后重试。
+
+### Lesson：经验如何获得、失去信任
+
+```mermaid
+stateDiagram-v2
+    [*] --> provisional: 从日志提出规则
+    provisional --> stable: 外部证据达标
+    provisional --> quarantined: 未解决的外部 harmed
+    stable --> quarantined: 未解决的外部 harmed
+    provisional --> archived: 持续无用或人工停用
+    stable --> archived: 持续无用或人工停用
+    quarantined --> archived: 修订成功、无法修复或人工停用
+    quarantined --> quarantined: 修订失败或暂无法判断，保留隔离
+```
+
+| 状态 | 含义 | 默认召回 |
 |---|---|---|
-| `Lesson` | 规则、scope、能力要求、项目、创建时间和状态 | 同一条规则可被多个 session 支持；沿用 Lesson 名称与 ID，保留已有 Skill 引用 |
-| `UsageRecord` | 规则 ID、session/task、召回与评审时间、结果、外部来源与摘要 | 统一记录 `recalled / observed / helped / harmed / no_effect / unknown`，保留完整历史 |
+| `provisional` | 提出的假设，仍需验证 | 可以，以待验证规则返回 |
+| `stable` | 满足外部证据要求的可靠经验 | 可以，以已验证规则返回 |
+| `quarantined` | 已有有害反例，停止使用并等待修订 | 不返回 |
+| `archived` | 已被替代、确认无法修复、持续无用或人工停用 | 不返回，保留历史 |
 
-一次召回为每条选中的规则写一条 `recalled` 记录。后续结果另追加一条记录，通过 `recall_id` 引用那条召回记录的 `usage_id`；不会用最新结果覆盖历史。首次从日志提出规则时追加 `observed`，没有事前召回时间。
+stable 必须同时满足：
 
-LLM 直接输出候选规则和旧规则的复用结果；每条结果自带 `outcome_source` 和 `observation_summary`，不再经过 Episode、观察数组和观察索引。代码校验身份、来源枚举与召回关联，补充 ID、时间和状态，在同一事务中保存规则、使用记录及已评审标记。日志队列/游标和 Skill 发布记录另作为运行数据保留。
+1. 至少两个不同 session 的 `tool/test/user` 来源记录支持规则，结果为 `observed` 或 `helped`。
+2. 至少一次真实的任务前召回得到外部 `helped`，时间满足 `Lesson.created_at ≤ recalled_at ≤ reviewed_at`。
+3. 没有未解决的外部 `harmed` 反例。
+
+同一 session 的多个日志片段只算一次支持；私有规则在其他项目中的 `observed` 不参与稳定化。模型自评与未知结果可以记录，但不能支撑 stable；LLM 对摘要和因果关系的判断仍可能出错，字段校验不等于独立验证其真实性。
+
+“持续无用”指最近三个独立 session 的外部结果连续为 `no_effect`，且窗口内没有 `helped`。**修订成功会创建新 Lesson，旧版归档。** 新版通过 `replaces_lesson_id` 关联旧版，从 provisional 重新验证；旧反例和证据完整保留，也不会转移给新版。隔离、归档不会因后来的 helped 自动恢复。详见[隔离、自动修订与归档](#隔离自动修订与归档)。
+
+### UsageRecord：反馈追加，历史不覆盖
+
+UsageRecord 的 `result` 描述一次召回或反馈，**后续结果另写新记录，历史不覆盖**：
+
+| result | 含义 |
+|---|---|
+| `observed` | 从这次经历提炼出或再次观察到规则；不要求原任务成功 |
+| `recalled` | 任务前取回了规则；不代表实际使用或有效 |
+| `helped` | 评审认为规则帮助了任务 |
+| `harmed` | 评审认为规则导致了问题 |
+| `no_effect` | 评审认为规则没有产生效果 |
+| `unknown` | 无法判断效果 |
+
+新规则首先附带 `observed`；携带任务上下文的召回追加 `recalled`；事后评审另追加结果，通过 `recall_id` 指向真实召回记录。来源 `tool/test/user` 与 `self_assessment/unknown` 分开保存，前者才可作为稳定化、隔离和无用归档的证据。单纯召回、未知结果或长期未使用都不证明 Lesson 无用。
+
+### Skill：可靠经验如何成为操作指南
+
+Skill 走“stable Lesson → `draft` 候选 → 必要的 `evaluate` 评测 → 人工 `approve` 发布 → `export` 导出 → harness 按需加载”。**stable 不会自动发布 Skill**；替代规则也需要重新验证、生成候选和审批，不自动改写已批准版本。
+
+已发布版本可回滚。Skill 不按发布时间或未记录使用的天数自动淘汰；停用依据关联规则的证据状态。关联 Lesson 被隔离或归档时，后台停用未修改的管理副本，并阻止旧候选获批；手工修改、锁定或 pinned 的文件保留并报告。停用影响后续加载，不能撤回已进入会话上下文的内容。详见[发布 Skill](#可选发布-skill)。
 
 ## 安装
 
@@ -149,20 +242,6 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 声明性事实、偏好和项目约定由各自的记忆系统负责。例如 super-memory 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
 
-## 经验如何成为 stable
-
-事后日志无需 Prediction 就能生成 provisional Lesson，但不能仅凭模型总结成为 stable。
-
-stable 必须同时满足：
-
-1. 至少两个不同 session 的 `tool/test/user` 来源记录支持规则，结果为 `observed` 或 `helped`。
-2. 至少一条外部 `helped` 记录关联真实召回，时间满足 `Lesson.created_at ≤ recalled_at ≤ reviewed_at`。
-3. 没有未解决的外部 `harmed` 反例。
-
-`observed` 表示这次经历支持规则，不要求原任务成功；同一个 session 的多个日志片段只算一次独立支持。私有规则在其他项目中的历史 `observed` 不参与稳定化。未解决的外部 `harmed` 会使规则进入 `quarantined`，立即退出默认召回；不会与仅仅尚未验证的 provisional 规则混在一起。
-
-`self_assessment` 和 `unknown` 可以保存在使用记录中，但不能支撑 stable。状态由确定性代码自动计算，不需要 `promote`，评审 worker 也不能直接指定 stable。结果摘要与 helped/harmed 判断仍来自 LLM；字段、关联与时序门控不能替代对摘要真实性和因果关系的独立验证。
-
 ## 隔离、自动修订与归档
 
 规则状态为 `provisional / stable / quarantined / archived`；默认召回只返回前两类。一次有 `tool/test/user` 结果支持的未解决 `harmed` 会在同一事务中隔离旧规则。停用前已召回的进行中任务仍可补充结果，历史不会覆盖，隔离或归档状态也不会被后来的 helped 自动恢复。
@@ -222,7 +301,7 @@ stable 必须同时满足：
   --source kimi --data @held-out-cases.json --allow-execution
 ```
 
-评测在隔离临时目录中比较 baseline/candidate，候选侧使用包含脚本、引用和资源的完整包快照，并自动把报告关联到候选。报告记录 `candidate_hash`，关联和发布时核对包哈希；候选修改后需要重新创建并评测。旧报告缺少包哈希时不能授权脚本发布。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+评测在隔离临时目录中比较 baseline/candidate，候选侧使用包含脚本、引用和资源的完整包快照，并自动把报告关联到候选。报告记录 `candidate_hash`，关联和发布时核对包哈希；候选修改后需要重新创建并评测。评测报告必须绑定实际候选包的哈希。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
 
 发布和回滚会先保存并同步快照，再提交操作意图，最后替换文件并提交元数据。真实写操作会在文件锁内恢复未完成的操作；遇到未知的人工修改时拒绝覆盖。
 
@@ -235,29 +314,19 @@ stable 必须同时满足：
 }'
 ```
 
-## 从旧版本迁移
+## 数据格式
 
-0.5.0 的 SQLite 业务表仍只有 `lessons` 和 `usage_records`。打开含 0.3.x 旧 `episodes / recalls / evidence` 表的 `state.db` 时，程序先用 SQLite backup 原子保存同目录的 `state.before-usage.db`，再在事务中合并历史记录并移除旧表。每次实际升级旧结构前会刷新备份；升级后的普通打开不会再次迁移或改写备份。Lesson ID、Skill 引用、时间和已解决反例均保留。
+0.6.0 只支持当前 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
-0.4.x 数据库首次打开时先原子备份为 `state.before-lifecycle.db`，再添加替代关系和修订重试字段、隔离已有未解决外部反例。已有 archived 和合法 resolved 记录保留，普通重新打开不重复升级。
+未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 
-从更早的 JSON 目录显式导入：
-
-```bash
-.venv/bin/super-rsi --home ~/.super-rsi-v5 migrate --from ~/.super-rsi
-```
-
-导入时仅在内存中读取旧 Episode、Prediction 和 Observation，直接生成 Lesson 与 UsageRecord，并保留日志游标和 Skill 元数据。源 JSON 目录保持不变，重复导入幂等；缺少有效召回关联的历史结果保留为空召回时间，不能被当作事前复用证据。
-
-也可迁移回同一个 HOME；旧 JSON 文件不会被自动删除。
+新安装可使用空数据目录。更新既有安装前应先完成离线数据整理，再切换代码；历史转换工具不随运行时分发。
 
 ## 数据与边界
 
 ```text
 ~/.super-rsi/
   state.db                 # 经验规则、使用历史、日志进度及发布元数据
-  state.before-usage.db     # 0.3.x 结构升级前备份
-  state.before-lifecycle.db # 0.4.x 生命周期升级前备份
   skills.lock              # Skill 文件变更与恢复的进程锁
   notifications.json       # 系统通知去重状态
   skills/                  # canonical Skill
@@ -269,7 +338,7 @@ stable 必须同时满足：
 
 - 原始 transcript、工具结果和 worker 输出都是不可信输入。
 - 日志片段与游标原子提交，评审结果与 reviewed 标记原子提交。
-- 新的项目私有经验按项目区分身份；既有 Lesson ID 与引用保留，历史跨项目的事后观察不支撑私有经验稳定化。
+- 项目私有经验按项目区分身份，Lesson ID 与使用、发布引用保持一致；跨项目的事后观察不支撑私有经验稳定化。
 - 自动学习维护 Lesson 和 UsageRecord、修订与停用规则；不会自动发布修订后的 Skill。
 - 跨项目公开、发布、脚本评测、回滚和强制覆盖保留人工边界。
 - 自动生成的脚本没有隐式执行权限。

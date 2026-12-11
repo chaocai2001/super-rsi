@@ -11,7 +11,6 @@ from .schema import EvidenceError, ValidationError
 from .skills import (
     SkillManager,
     copy_package,
-    materialize_revision,
     package_hash,
     revision_package_hash,
     skill_lock,
@@ -66,11 +65,7 @@ class EvaluationRunner:
             candidates = self.engine.store.root / "candidates"
             candidate = candidates / revision_id
             expected_hash = revision_package_hash(candidates, revision)
-            if candidate.is_dir():
-                copy_package(candidate, snapshot)
-            else:
-                # Older metadata-only revisions can be evaluated without modifying their home.
-                materialize_revision(revision, snapshot)
+            copy_package(candidate, snapshot)
             snapshot_hash = package_hash(snapshot)
             if snapshot_hash != expected_hash:
                 raise EvidenceError("candidate changed while creating the evaluation snapshot")

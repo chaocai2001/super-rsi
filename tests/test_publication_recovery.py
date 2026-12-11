@@ -144,9 +144,16 @@ elif phase == "metadata":
         if changes.get("state") == "disabled": os._exit(73)
         return original(name,changes)
     manager.store.update_skill=update
+elif phase == "committed":
+    original=manager.store.update_skill
+    def update(name,changes):
+        result=original(name,changes)
+        if changes.get("state") == "disabled": os._exit(73)
+        return result
+    manager.store.update_skill=update
 manager.disable_invalid_skills()
 '''
-        for phase in ("intent", "move", "metadata"):
+        for phase in ("intent", "move", "metadata", "committed"):
             with self.subTest(phase=phase):
                 self.fixture.tearDown()
                 self.fixture.setUp()
@@ -160,12 +167,12 @@ manager.disable_invalid_skills()
                 )
                 self.assertEqual(process.returncode, 73, process.stderr)
                 record = self.manager.store.registry()["skills"]["testing-verification"]
-                self.assertEqual(record["state"], "disabling")
+                self.assertEqual(record["state"], "disabled" if phase == "committed" else "disabling")
                 snapshots = list((self.manager.archive / ".disabled-snapshots").rglob("SKILL.md"))
                 self.assertEqual(len(snapshots), 1)
                 self.assertEqual(snapshots[0].read_text(), fixtures.skill_content())
                 recovered = SkillManager(self.root, LearningEngine(self.root))
-                self.assertEqual(recovered.disable_invalid_skills()["attention"], [])
+                self.assertEqual(recovered.disable_invalid_skills(set())["attention"], [])
                 self.assertFalse((recovered.skills / "testing-verification").exists())
                 self.assertEqual(recovered.store.registry()["skills"]["testing-verification"]["state"], "disabled")
                 self.assertEqual(recovered.disable_invalid_skills(), {"changed": [], "attention": []})

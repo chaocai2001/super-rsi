@@ -79,9 +79,6 @@ class KimiAdapter:
             return None, end_offset
         return transcript, end_offset
 
-    def detect_capabilities(self) -> list[str]:
-        return ["file", "terminal", "test", "skills", "subagents"]
-
     def review_command(self, prompt: str) -> list[str]:
         executable = os.environ.get("KIMI_BIN") or shutil.which("kimi") or str(self.home / "bin" / "kimi")
         return [executable, "-p", prompt]
@@ -99,7 +96,22 @@ class KimiAdapter:
     def _is_worker(self, path: Path, state: dict) -> bool:
         if any(is_worker_prompt(str(state.get(key) or "")) for key in ("title", "lastPrompt")):
             return True
-        return is_worker_prompt(first_user_prompt(path, self.parse_file))
+        return is_worker_prompt(first_user_prompt(path, self._user_text))
+
+    @staticmethod
+    def _user_text(record: dict) -> str:
+        if record.get("type") == "agent.message.appended":
+            envelope = record.get("message") or {}
+            message = envelope.get("message") or {}
+            origin = (envelope.get("meta") or {}).get("origin") or {}
+        elif record.get("type") == "context.append_message":
+            message = record.get("message") or {}
+            origin = message.get("origin") or {}
+        else:
+            return ""
+        if message.get("role") != "user" or origin.get("kind", "user") != "user":
+            return ""
+        return content_text(message.get("content"))
 
     @staticmethod
     def _iso(value) -> str:

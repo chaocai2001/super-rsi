@@ -40,7 +40,7 @@ class CodexAdapter:
                 continue
             if session_id and metadata.get("id") != session_id:
                 continue
-            if is_worker_prompt(first_user_prompt(path, self.parse_file)):
+            if is_worker_prompt(first_user_prompt(path, self._user_text)):
                 continue
             files.append(path)
         return files
@@ -85,9 +85,6 @@ class CodexAdapter:
             return None, end_offset
         return transcript, end_offset
 
-    def detect_capabilities(self) -> list[str]:
-        return ["file", "terminal", "test", "skills", "subagents"]
-
     def review_command(self, prompt: str) -> list[str]:
         executable = os.environ.get("CODEX_BIN") or shutil.which("codex")
         if not executable:
@@ -98,6 +95,17 @@ class CodexAdapter:
             )
             executable = str(next((path for path in candidates if path.exists()), "codex"))
         return [executable, "exec", "--ephemeral", prompt]
+
+    @staticmethod
+    def _user_text(record: dict) -> str:
+        payload = record.get("payload") or {}
+        if (
+            record.get("type") != "response_item" or not isinstance(payload, dict)
+            or payload.get("type") != "message" or payload.get("role") != "user"
+        ):
+            return ""
+        text = content_text(payload.get("content"), TEXT_TYPES)
+        return "" if CodexAdapter._is_wrapper(text) else text
 
     @staticmethod
     def _session_id(path: Path) -> str:

@@ -124,7 +124,7 @@ class RepairAutomationTest(unittest.TestCase):
         self.temporary.cleanup()
 
     def run_auto(self, repairer, **kwargs):
-        return run_auto(self.engine, self.manager, {"codex": self.adapter}, None, repairer=repairer, **kwargs)
+        return run_auto(self.engine.store.root, {"codex": self.adapter}, None, repairer=repairer, **kwargs)
 
     def test_auto_repairs_only_one_rule_and_does_not_copy_support(self):
         first = quarantine(self.engine, "a")
@@ -187,7 +187,7 @@ class RepairAutomationTest(unittest.TestCase):
         lesson = quarantine(self.engine)
         repairer = mock.Mock(side_effect=ReviewUnavailableError("provider unavailable"))
         result = run_auto(
-            self.engine, self.manager, {"codex": self.adapter}, None, repairer=repairer,
+            self.engine.store.root, {"codex": self.adapter}, None, repairer=repairer,
             fallback_adapters=[SimpleNamespace(name="kimi")],
         )
         current = self.engine.store.get_lesson(lesson["lesson_id"])
@@ -219,7 +219,7 @@ class RepairAutomationTest(unittest.TestCase):
 
     def test_operational_skill_stop_errors_degrade_but_protection_does_not(self):
         for kind, expected in (("disable_error", "degraded"), ("protected", "ok")):
-            with self.subTest(kind=kind), mock.patch.object(self.manager, "disable_invalid_skills", return_value={
+            with self.subTest(kind=kind), mock.patch.object(SkillManager, "disable_invalid_skills", return_value={
                 "changed": [], "attention": [{"kind": kind, "skill_name": "testing", "reason": kind}],
             }):
                 result = self.run_auto(mock.Mock(side_effect=AssertionError("no quarantined rule")))

@@ -7,7 +7,6 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 
 from .engine import LearningEngine
@@ -140,15 +139,13 @@ def revision_package_hash(candidates: Path, revision: dict) -> str:
     candidate = candidates / revision["revision_id"]
     actual = package_hash(candidate)
     expected = revision.get("candidate_hash")
-    if expected is not None and actual != expected:
+    if not isinstance(expected, str) or not expected:
+        raise EvidenceError("candidate must bind a package hash; create a new candidate")
+    if actual != expected:
         raise EvidenceError("candidate package changed or disappeared; create and evaluate a new candidate")
-    if actual is not None:
-        return actual
-    # Older metadata-only revisions remain evaluatable without writing their home.
-    with tempfile.TemporaryDirectory(prefix="super-rsi-package-") as directory:
-        package = Path(directory) / "candidate"
-        materialize_revision(revision, package)
-        return package_hash(package)
+    if not (candidate / "SKILL.md").is_file():
+        raise EvidenceError("candidate package must contain SKILL.md")
+    return actual
 
 
 def validate_skill_content(name: str, content: str) -> None:
@@ -264,8 +261,14 @@ class SkillManager:
     def _install_publication(self, revision: dict) -> None:
         if package_hash(self.skills / revision["skill_name"]) != revision["base_hash"]:
             raise EvidenceError("skill changed after publication intent; replacement refused")
+        source = self.blobs / revision["revision_id"] / "after"
+        if not source.is_dir():
+            raise EvidenceError("publication snapshot is missing; replacement refused")
+        actual = package_hash(source) if any(source.iterdir()) else None
+        if actual != revision["after_hash"]:
+            raise EvidenceError("publication snapshot has unknown changes; replacement refused")
         replace_package(
-            self.blobs / revision["revision_id"] / "after",
+            source,
             self.skills / revision["skill_name"],
             remove_if_empty=revision["after_hash"] is None,
             backup=self._publication_backup(revision), durable=True,
@@ -283,10 +286,8 @@ class SkillManager:
         before_hash = package_hash(before) if any(before.iterdir()) else None
         if before_hash != revision["base_hash"]:
             raise EvidenceError("publication snapshot has unknown changes; recovery refused")
-        # The previous protocol copied the after snapshot only after installation.
-        # Its hash-matching active package can safely complete that interrupted step.
         if not after.is_dir():
-            copy_package(target, after)
+            raise EvidenceError("publication snapshot is missing; recovery refused")
         after_hash = package_hash(after) if any(after.iterdir()) else None
         if after_hash != revision["after_hash"]:
             raise EvidenceError("publication snapshot has unknown changes; recovery refused")
@@ -312,7 +313,6 @@ class SkillManager:
                 registry_changes.update({
                     "agent_created": True,
                     "published_at": revision["published_at"],
-                    "last_used_at": revision["published_at"],
                 })
             self.store.update_skill(revision["skill_name"], registry_changes)
         return revision
@@ -401,10 +401,9 @@ class SkillManager:
         if report["revision_id"] != revision["revision_id"]:
             raise EvidenceError("evaluation report belongs to a different revision")
         evaluated_hash = report.get("candidate_hash")
-        has_scripts = self._has_scripts(revision)
-        if evaluated_hash is None and has_scripts:
-            raise EvidenceError("script evaluation must bind a candidate hash; evaluate again")
-        if evaluated_hash is not None and evaluated_hash != current_hash:
+        if not isinstance(evaluated_hash, str) or not evaluated_hash:
+            raise EvidenceError("evaluation must bind a candidate hash; evaluate again")
+        if evaluated_hash != current_hash:
             raise EvidenceError("candidate differs from its evaluated package; evaluate again")
 
     def _attach_evaluation(self, revision_id: str, eval_report_id: str) -> dict:
@@ -526,15 +525,6 @@ class SkillManager:
                 self.store.save_export(key, record)
                 return record
 
-    def record_use(self, skill_name: str) -> dict:
-        with skill_lock(self.root):
-            self._reconcile_publications()
-            with self.store.transaction():
-                registry = self.store.registry()
-                if skill_name not in registry.get("skills", {}):
-                    raise KeyError(f"unknown published skill: {skill_name}")
-                return self.store.update_skill(skill_name, {"last_used_at": utc_now()})
-
     def set_protection(self, skill_name: str, *, locked: bool | None = None, pinned: bool | None = None) -> dict:
         with skill_lock(self.root):
             self._reconcile_publications()
@@ -549,62 +539,14 @@ class SkillManager:
                     changes["pinned"] = pinned
                 return self.store.update_skill(skill_name, changes)
 
-    def curate(self, stale_after_days: int = 14, archive_after_days: int = 30) -> dict:
-        with skill_lock(self.root):
-            self._reconcile_publications()
-            with self.store.transaction():
-                registry = self.store.registry()
-                now = datetime.now(timezone.utc)
-                changed = []
-                for name, record in registry.get("skills", {}).items():
-                    if not record.get("agent_created") or record.get("locked") or record.get("pinned"):
-                        continue
-                    if record.get("state") == "archived" or record.get("state", "").startswith("disabl"):
-                        continue
-                    timestamp = record.get("last_used_at") or record["published_at"]
-                    last_used = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                    age = (now - last_used).days
-                    if age >= archive_after_days:
-                        active = self.skills / name
-                        replace_package(active, self.archive / name)
-                        shutil.rmtree(active)
-                        record.update({"state": "archived", "archived_at": utc_now()})
-                        self._archive_exports(name)
-                        changed.append({"skill_name": name, "state": "archived"})
-                    elif age >= stale_after_days and record.get("state") != "stale":
-                        record["state"] = "stale"
-                        changed.append({"skill_name": name, "state": "stale"})
-                for item in changed:
-                    name = item["skill_name"]
-                    record = registry["skills"][name]
-                    self.store.update_skill(name, {"state": record["state"], "archived_at": record["archived_at"]})
-                return {"changed": changed}
-
-    def restore(self, skill_name: str) -> dict:
-        with skill_lock(self.root):
-            self._reconcile_publications()
-            with self.store.transaction():
-                registry = self.store.registry()
-                record = registry.get("skills", {}).get(skill_name)
-                if record:
-                    self._require_active_lessons(skill_name, record.get("current_revision"))
-                if not record or record.get("state") != "archived":
-                    raise EvidenceError(f"skill is not archived: {skill_name}")
-                if (self.skills / skill_name).exists():
-                    raise EvidenceError(f"an active skill already occupies: {skill_name}")
-                replace_package(self.archive / skill_name, self.skills / skill_name)
-                shutil.rmtree(self.archive / skill_name)
-                record.update({"state": "active", "last_used_at": utc_now(), "archived_at": None})
-                return self.store.update_skill(skill_name, {
-                    "state": record["state"], "last_used_at": record["last_used_at"], "archived_at": None,
-                })
-
-    def _inactive_lesson_ids(self, revision_id: str | None) -> list[str]:
+    def _inactive_lesson_ids(self, revision_id: str | None, lesson_ids: set[str] | None = None) -> list[str]:
         if not revision_id:
             return []
         revision = self.store.get_revision(revision_id)
         inactive = []
         for lesson_id in revision["lesson_ids"]:
+            if lesson_ids is not None and lesson_id not in lesson_ids:
+                continue
             try:
                 status = self.store.get_lesson(lesson_id)["status"]
             except KeyError:
@@ -618,7 +560,7 @@ class SkillManager:
         if inactive:
             raise EvidenceError(f"skill references inactive lessons: {skill_name}: {', '.join(inactive)}")
 
-    def _invalid_skill_copies(self) -> tuple[list[dict], list[dict]]:
+    def _invalid_skill_copies(self, lesson_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
         """Read each published copy's own revision, including stale exports."""
         copies = []
         attention = []
@@ -637,7 +579,8 @@ class SkillManager:
             invalid_locations = []
             for location in locations:
                 try:
-                    inactive = self._inactive_lesson_ids(location["revision_id"])
+                    selected = None if location["record"].get("state", "").startswith("disabl") else lesson_ids
+                    inactive = self._inactive_lesson_ids(location["revision_id"], selected)
                 except KeyError as error:
                     attention.append({
                         "skill_name": name, "kind": "disable_error", "reason": str(error),
@@ -822,7 +765,7 @@ class SkillManager:
             return self._copy_attention(copy, "unmanaged", "Skill 原加载路径在归档期间被重新创建，已保留")
         return None
 
-    def disable_invalid_skills(self) -> dict:
+    def disable_invalid_skills(self, lesson_ids: set[str] | None = None) -> dict:
         """Durably stop unmodified copies of invalid rules, preserving recoverable bytes."""
         with self.store.read() as connection:
             if connection.in_transaction:
@@ -837,7 +780,7 @@ class SkillManager:
                     "skill_name": "publication", "kind": "disable_error",
                     "reason": str(error), "lesson_ids": [],
                 }
-            copies, attention = self._invalid_skill_copies()
+            copies, attention = self._invalid_skill_copies(lesson_ids)
             if reconciliation_error:
                 attention.append(reconciliation_error)
             for copy in copies:
@@ -867,14 +810,3 @@ class SkillManager:
                     item["preserved_sources"] = [str(path) for path in self._retained_sources(copy, self._disable_snapshot(copy))]
                     attention.append(item)
         return {"changed": changed, "attention": attention}
-
-    def _archive_exports(self, skill_name: str) -> None:
-        exports = self.store.exports()
-        for key, record in exports.items():
-            if record["skill_name"] != skill_name:
-                continue
-            destination = Path(record["destination"])
-            if destination.is_dir() and package_hash(destination) == record["destination_hash"]:
-                shutil.rmtree(destination)
-            record["state"] = "archived" if not destination.exists() else "archived_with_unmanaged_changes"
-            self.store.save_export(key, record)

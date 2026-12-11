@@ -96,22 +96,6 @@ class SkillManagerTest(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "base hash mismatch"):
             self.propose("Stale patch", "wrong-hash")
 
-    def test_curate_archive_and_restore(self) -> None:
-        self.manager.publish(self.propose()["revision_id"], "reviewer")
-        export_root = self.root / "native"
-        exported = self.manager.export("testing-verification", "kimi", export_root)
-        registry = self.manager.store.registry()
-        registry["skills"]["testing-verification"]["last_used_at"] = "2020-01-01T00:00:00Z"
-        self.manager.store.write_registry(registry)
-        changed = self.manager.curate(stale_after_days=14, archive_after_days=30)
-        self.assertEqual(changed["changed"][0]["state"], "archived")
-        self.assertFalse((self.manager.skills / "testing-verification").exists())
-        self.assertFalse(Path(exported["destination"]).exists())
-        self.manager.restore("testing-verification")
-        self.assertTrue((self.manager.skills / "testing-verification" / "SKILL.md").is_file())
-        reexported = self.manager.export("testing-verification", "kimi", export_root)
-        self.assertEqual(reexported["state"], "active")
-
     def test_script_package_requires_attached_non_regression_evaluation(self) -> None:
         revision = self.manager.propose(
             "testing-verification", [self.lesson["lesson_id"]], skill_content(), "",
@@ -134,6 +118,22 @@ class SkillManagerTest(unittest.TestCase):
         self.assertIn("Always inspect collected test counts", candidate["content"])
         published = self.manager.publish(candidate["revision_id"], "reviewer")
         self.assertEqual(published["status"], "published")
+
+    def test_publication_requires_candidate_package_and_bound_hash(self) -> None:
+        import shutil
+        for missing in ("package", "hash"):
+            with self.subTest(missing=missing):
+                revision = self.propose()
+                candidate = self.manager.candidates / revision["revision_id"]
+                if missing == "package":
+                    shutil.rmtree(candidate)
+                else:
+                    revision["candidate_hash"] = None
+                    self.manager.store.save_revision(revision)
+                with self.assertRaises(EvidenceError):
+                    self.manager.publish(revision["revision_id"], "human")
+                self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "candidate")
+                self.assertFalse((self.manager.skills / "testing-verification").exists())
 
     def test_provisional_lesson_cannot_create_candidate(self) -> None:
         result = self.engine.apply_review({
@@ -174,22 +174,23 @@ class SkillManagerTest(unittest.TestCase):
         self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "candidate")
         self.assertFalse((self.manager.skills / "testing-verification").exists())
 
-    def test_legacy_unbound_script_report_requires_reevaluation(self) -> None:
-        revision = self.manager.propose(
-            "testing-verification", [self.lesson["lesson_id"]], skill_content(), "",
-            {"scripts/verify.py": "print('verify')"},
-        )
-        self.manager.store.save_eval_report({
-            "eval_report_id": "eval_legacy", "revision_id": revision["revision_id"],
-            "comparison": "IMPROVED", "created_at": "2026-01-01T00:00:00Z",
-        })
-        with self.assertRaisesRegex(EvidenceError, "bind a candidate hash"):
-            self.manager.attach_evaluation(revision["revision_id"], "eval_legacy")
-        # Migrated metadata can already reference an old report; publish must check too.
-        revision["eval_report_id"] = "eval_legacy"
-        self.manager.store.save_revision(revision)
-        with self.assertRaisesRegex(EvidenceError, "bind a candidate hash"):
-            self.manager.publish(revision["revision_id"], "reviewer")
+    def test_evaluation_report_requires_bound_hash_for_every_package(self) -> None:
+        for files in ({}, {"scripts/verify.py": "print('verify')"}):
+            with self.subTest(files=files):
+                revision = self.manager.propose(
+                    "testing-verification", [self.lesson["lesson_id"]], skill_content(), "", files,
+                )
+                report_id = "eval_unbound_" + revision["revision_id"]
+                self.manager.store.save_eval_report({
+                    "eval_report_id": report_id, "revision_id": revision["revision_id"],
+                    "comparison": "IMPROVED", "created_at": "2026-01-01T00:00:00Z",
+                })
+                with self.assertRaisesRegex(EvidenceError, "bind a candidate hash"):
+                    self.manager.attach_evaluation(revision["revision_id"], report_id)
+                revision["eval_report_id"] = report_id
+                self.manager.store.save_revision(revision)
+                with self.assertRaisesRegex(EvidenceError, "bind a candidate hash"):
+                    self.manager.publish(revision["revision_id"], "reviewer")
 
     def test_default_export_uses_custom_harness_directory(self) -> None:
         self.manager.publish(self.propose()["revision_id"], "reviewer")
@@ -201,13 +202,6 @@ class SkillManagerTest(unittest.TestCase):
                 target = home / "skills" / "testing-verification"
                 self.assertEqual(record["destination"], str(target))
                 self.assertEqual((target / "SKILL.md").read_text(), skill_content())
-
-    def test_unchanged_curation_does_not_rewrite_registry(self) -> None:
-        self.manager.publish(self.propose()["revision_id"], "reviewer")
-        with self.manager.store.transaction() as connection:
-            before = connection.total_changes
-            self.assertEqual(self.manager.curate(), {"changed": []})
-            self.assertEqual(connection.total_changes, before)
 
     def test_revoked_lesson_during_snapshot_cannot_publish(self) -> None:
         revision = self.propose()
@@ -236,7 +230,7 @@ class SkillManagerTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "manual change")
         self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "publishing")
 
-    def test_legacy_installed_publication_can_rebuild_missing_after_snapshot(self) -> None:
+    def test_installed_publication_refuses_missing_after_snapshot(self) -> None:
         revision = self.propose()
         target = self.manager.skills / revision["skill_name"]
         snapshot = self.manager.blobs / revision["revision_id"]
@@ -247,11 +241,11 @@ class SkillManagerTest(unittest.TestCase):
             "published_at": "2026-01-01T00:00:00Z", "after_hash": revision["candidate_hash"],
         })
         self.manager.store.save_revision(revision)
-        self.manager.recover_publications()
-        self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "published")
-        self.assertEqual(package_hash(snapshot / "after"), revision["candidate_hash"])
-        self.manager.rollback(revision["revision_id"], "reviewer")
-        self.assertFalse(target.exists())
+        with self.assertRaisesRegex(EvidenceError, "snapshot is missing"):
+            self.manager.recover_publications()
+        self.assertEqual(self.manager.store.get_revision(revision["revision_id"])["status"], "publishing")
+        self.assertFalse((snapshot / "after").exists())
+        self.assertEqual(package_hash(target), revision["candidate_hash"])
 
     def test_interrupted_backup_cleanup_never_restores_partial_backup(self) -> None:
         import shutil
@@ -306,6 +300,29 @@ class SkillManagerTest(unittest.TestCase):
             self.manager.export("testing-verification", "codex", self.root / "other")
         self.assertEqual(self.manager.store.get_revision(published["revision_id"])["status"], "published")
 
+    def test_scoped_disable_checks_only_selected_rule_copies(self) -> None:
+        self.publish_with_exports()
+        other = {**self.lesson, "lesson_id": "unrelated-rule", "statement": "A separate valid rule"}
+        self.manager.store.create_lesson(other)
+        name = "unrelated-skill"
+        candidate = self.manager.propose(name, [other["lesson_id"]], skill_content(name=name), "")
+        self.manager.publish(candidate["revision_id"], "human")
+        self.engine.archive(self.lesson["lesson_id"])
+        self.engine.archive(other["lesson_id"])
+        unrelated = self.manager.skills / name
+        original = package_hash
+        def only_selected(path):
+            self.assertNotEqual(path, unrelated)
+            return original(path)
+        with mock.patch("super_rsi.skills.package_hash", side_effect=only_selected):
+            result = self.manager.disable_invalid_skills({self.lesson["lesson_id"]})
+        self.assertEqual(len(result["changed"]), 3)
+        self.assertEqual(result["attention"], [])
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(self.manager.store.registry()["skills"][name]["state"], "active")
+        self.assertEqual(self.manager.disable_invalid_skills({other["lesson_id"]})["attention"], [])
+        self.assertFalse(unrelated.exists())
+
     def test_modified_copies_are_preserved_while_other_copies_stop(self) -> None:
         _, exports = self.publish_with_exports()
         canonical = self.manager.skills / "testing-verification" / "SKILL.md"
@@ -339,15 +356,6 @@ class SkillManagerTest(unittest.TestCase):
                 self.assertTrue((self.manager.skills / "testing-verification").exists())
                 self.assertTrue(all(Path(record["destination"]).exists() for record in exports))
 
-    def test_restore_refuses_an_archived_skill_with_disabled_rule(self) -> None:
-        self.manager.publish(self.propose()["revision_id"], "human")
-        self.manager.store.update_skill("testing-verification", {"last_used_at": "2020-01-01T00:00:00Z"})
-        self.manager.curate()
-        self.engine.archive(self.lesson["lesson_id"])
-        with self.assertRaisesRegex(EvidenceError, "inactive lessons"):
-            self.manager.restore("testing-verification")
-        self.assertFalse((self.manager.skills / "testing-verification").exists())
-
     def test_interruption_after_disable_intent_recovers_without_losing_package(self) -> None:
         self.manager.publish(self.propose()["revision_id"], "human")
         self.engine.archive(self.lesson["lesson_id"])
@@ -357,7 +365,7 @@ class SkillManagerTest(unittest.TestCase):
         self.assertEqual(self.manager.store.registry()["skills"]["testing-verification"]["state"], "disabling")
         self.assertTrue((self.manager.skills / "testing-verification").exists())
         recovered = SkillManager(self.root, self.engine)
-        result = recovered.disable_invalid_skills()
+        result = recovered.disable_invalid_skills(set())
         self.assertEqual(result["attention"], [])
         self.assertFalse((recovered.skills / "testing-verification").exists())
         self.assertEqual(recovered.store.registry()["skills"]["testing-verification"]["state"], "disabled")
@@ -398,7 +406,7 @@ class SkillManagerTest(unittest.TestCase):
         )
         self.manager.publish(candidate["revision_id"], "human")
         self.engine.archive(self.lesson["lesson_id"])
-        result = self.manager.disable_invalid_skills()
+        result = self.manager.disable_invalid_skills({self.lesson["lesson_id"]})
         self.assertEqual(len(result["changed"]), 2)
         self.assertEqual(result["attention"], [])
         self.assertTrue((self.manager.skills / "testing-verification").exists())
@@ -579,10 +587,10 @@ class SkillManagerTest(unittest.TestCase):
         for name in ("disabled", "disabled-source"):
             candidate = self.manager.propose(name, [replacement["lesson_id"]], skill_content(name=name), "")
             self.manager.publish(candidate["revision_id"], "human")
-            self.manager.store.update_skill(name, {"last_used_at": "2020-01-01T00:00:00Z"})
-        self.manager.curate()
-        self.assertTrue((self.manager.archive / "disabled" / "SKILL.md").is_file())
-        self.assertTrue((self.manager.archive / "disabled-source" / "SKILL.md").is_file())
+        self.engine.archive(replacement["lesson_id"])
+        self.assertEqual(self.manager.disable_invalid_skills()["attention"], [])
+        self.assertTrue((self.manager.archive / ".disabled-snapshots" / "disabled").is_dir())
+        self.assertTrue((self.manager.archive / ".disabled-snapshots" / "disabled-source").is_dir())
         self.assertEqual(snapshot.read_bytes(), expected_snapshot)
         self.assertEqual(moved.read_bytes(), expected_source)
 
@@ -599,7 +607,7 @@ class SkillManagerTest(unittest.TestCase):
             self.assertEqual(connection.total_changes, before)
         self.assertEqual((target / "SKILL.md").read_text(), skill_content())
 
-    def test_package_hash_matches_legacy_binary_manifest(self) -> None:
+    def test_package_hash_includes_binary_supporting_files(self) -> None:
         package = self.root / "hash-fixture"
         (package / "assets").mkdir(parents=True)
         (package / "SKILL.md").write_bytes(b"procedure\n")

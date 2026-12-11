@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 
 from super_rsi.engine import LearningEngine
-from super_rsi.review import apply_review
 from super_rsi.schema import EvidenceError
 
 
@@ -13,14 +12,14 @@ class AutomaticApplicationTest(unittest.TestCase):
     def test_recalled_lesson_application_is_recorded_automatically(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             engine = LearningEngine(Path(directory))
-            first = apply_review(engine, {
+            first = engine.apply_review({
                 "task_id": "first", "session_id": "first-session",
                 "lesson": {"statement": "Inspect test collection", "scope": {"when": "testing"}, "outcome_source": "test", "observation_summary": "0 collected"},
                 "applications": [],
             })
             lesson = first["lesson"]
             engine.recall("test again", task_id="second", session_id="second-session", harness="codex")
-            result = apply_review(engine, {
+            result = engine.apply_review({
                 "task_id": "second", "session_id": "second-session",
                 "applications": [{"lesson_id": lesson["lesson_id"], "outcome_source": "test", "observation_summary": "4 passed", "result": "helped"}],
                 "lesson": None,
@@ -37,7 +36,7 @@ class AutomaticApplicationTest(unittest.TestCase):
                 "applications": [{"lesson_id": "lesson_injected", "outcome_source": "test", "observation_summary": "passed", "result": "helped"}],
             }
             with self.assertRaises((EvidenceError, KeyError)):
-                apply_review(engine, review)
+                engine.apply_review(review)
             self.assertEqual(engine.store.list_usage(), [])
 
 

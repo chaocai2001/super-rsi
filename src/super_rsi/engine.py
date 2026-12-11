@@ -96,7 +96,6 @@ class LearningEngine:
     def __init__(self, root: Path):
         self.store = Store(root)
 
-    @mutation
     def recall(
         self,
         query: str | list[str],
@@ -133,8 +132,17 @@ class LearningEngine:
             for score, _, lesson in candidates[:limit]
         ]
         if task_id and recalled:
-            now = utc_now()
             with self.store.transaction():
+                current = []
+                for item in recalled:
+                    lesson = self.store.get_lesson(item["lesson_id"])
+                    if lesson["status"] in {"provisional", "stable"}:
+                        current.append({
+                            **item, "status": lesson["status"],
+                            "recall_mode": "verified_rule" if lesson["status"] == "stable" else "provisional_hypothesis",
+                        })
+                recalled = current
+                now = utc_now()
                 for lesson in recalled:
                     self.store.add_usage({
                         "usage_id": new_id("usage"),
@@ -243,7 +251,7 @@ class LearningEngine:
         if candidate is not None and not self._candidate_allowed(candidate, context, applications):
             candidate = None
         if candidate is not None:
-            lesson_id = self._candidate_lesson_id(candidate, context["project"])
+            lesson_id = lesson_fingerprint(candidate["statement"], candidate["scope"], project=context["project"])
             self.store.create_lesson({
                 "lesson_id": lesson_id, "statement": candidate["statement"].strip(), "scope": candidate["scope"],
                 "status": "provisional", "required_capabilities": candidate.get("required_capabilities", []),
@@ -283,15 +291,6 @@ class LearningEngine:
                 return False
         return True
 
-    def _candidate_lesson_id(self, candidate: dict[str, Any], project: str) -> str:
-        statement, scope = candidate["statement"], candidate["scope"]
-        scoped_id = lesson_fingerprint(statement, scope, project=project)
-        legacy_id = lesson_fingerprint(statement, scope)
-        for lesson_id in (scoped_id, legacy_id):
-            if self.store.project_lesson(lesson_id, project) is not None:
-                return lesson_id
-        return scoped_id
-
     @staticmethod
     def _matching_recall(
         recalls: list[dict[str, Any]], application: dict[str, Any], context: dict[str, Any],
@@ -314,6 +313,10 @@ class LearningEngine:
             "review_id": review_id,
             "lesson": self.store.get_lesson(observed["lesson_id"]) if observed else None,
             "applications": [item for item in usages if item["result"] != "observed"],
+            "disabled_lesson_ids": sorted({
+                item["lesson_id"] for item in usages
+                if self.store.get_lesson(item["lesson_id"])["status"] in {"quarantined", "archived"}
+            }),
             "already_applied": already_applied,
         }
 
@@ -356,20 +359,13 @@ class LearningEngine:
         return generation
 
     def _replacement(self, lesson_id: str) -> dict[str, Any] | None:
-        return next((
-            lesson for lesson in self.store.list_lessons()
-            if lesson.get("replaces_lesson_id") == lesson_id
-        ), None)
+        return self.store.replacement_for(lesson_id)
 
     def next_repair(self, *, now: float | None = None) -> dict[str, Any] | None:
         now = time.time() if now is None else now
         candidates = [
-            lesson for lesson in self.store.list_lessons()
-            if lesson["status"] == "quarantined"
-            and lesson.get("repair_attempts", 0) < 3
-            and lesson.get("repair_after", 0) <= now
-            and self._replacement(lesson["lesson_id"]) is None
-            and self.repair_generation(lesson["lesson_id"]) < 3
+            lesson for lesson in self.store.repair_candidates(now)
+            if self.repair_generation(lesson["lesson_id"]) < 3
         ]
         return min(candidates, key=lambda lesson: (self._disable_cutoff(lesson), lesson["lesson_id"])) if candidates else None
 

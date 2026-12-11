@@ -83,11 +83,15 @@ class EvaluationRunnerTest(unittest.TestCase):
             root = Path(directory)
             engine = LearningEngine(root / "store")
             revision_id = "revision_test"
+            candidate = engine.store.root / "candidates" / revision_id
+            candidate.mkdir(parents=True)
+            (candidate / "SKILL.md").write_text("assert collected > 0")
             engine.store.save_revision({
                 "revision_id": revision_id,
                 "skill_name": "testing",
                 "lesson_ids": ["lesson_test"],
                 "content": "assert collected > 0",
+                "candidate_hash": package_hash(candidate),
                 "status": "candidate",
                 "created_at": "2026-01-01T00:00:00Z",
             })
@@ -112,7 +116,7 @@ class EvaluationRunnerTest(unittest.TestCase):
             self.assertEqual(report["candidate"]["passed"], 1)
             self.assertEqual(engine.store.get_revision(revision_id)["eval_report_id"], report["eval_report_id"])
             self.assertTrue(report["candidate_hash"])
-            self.assertFalse((engine.store.root / "candidates").exists())
+            self.assertEqual((candidate / "SKILL.md").read_text(), "assert collected > 0")
             self.assertFalse((workspace / "candidate.txt").exists())
 
     def test_evaluation_uses_complete_package_and_preserves_sources(self) -> None:
@@ -145,6 +149,25 @@ class EvaluationRunnerTest(unittest.TestCase):
                 EvaluationRunner(engine, adapter, True).run(revision["revision_id"], [case])
             self.assertEqual(adapter.prompts, [])
             self.assertIsNone(engine.store.get_revision(revision["revision_id"])["eval_report_id"])
+
+    def test_missing_package_or_hash_is_not_rebuilt_from_metadata(self) -> None:
+        for missing in ("package", "hash"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                engine = LearningEngine(root / "store")
+                revision = self.package_revision(engine)
+                case = self.package_case(root)
+                candidate = engine.store.root / "candidates" / revision["revision_id"]
+                if missing == "package":
+                    import shutil
+                    shutil.rmtree(candidate)
+                else:
+                    engine.store.save_revision({**revision, "candidate_hash": None})
+                adapter = PackageAdapter()
+                with self.assertRaises(EvidenceError):
+                    EvaluationRunner(engine, adapter, True).run(revision["revision_id"], [case])
+                self.assertEqual(adapter.prompts, [])
+                self.assertEqual(candidate.exists(), missing != "package")
 
     def test_worker_cannot_validate_a_modified_staged_package(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from super_rsi.adapters.codex import CodexAdapter
 from super_rsi.adapters.kimi import KimiAdapter
@@ -90,8 +91,41 @@ class KimiAdapterTest(unittest.TestCase):
         self.assertEqual(self.adapter.find_log_files(session_id="other"), [])
         self.assertEqual(self.adapter.find_log_files(session_id="session-a"), [self.wire])
 
+    def test_worker_probe_stops_at_first_user_without_parsing_transcript(self) -> None:
+        self.set_state()
+        write_jsonl(self.wire, [{
+            "type": "agent.message.appended",
+            "message": {"message": {"role": "user", "content": "ordinary task"}},
+        }, {
+            "type": "context.append_message",
+            "message": {"role": "user", "content": "super-rsi review later text"},
+        }])
+        with mock.patch.object(self.adapter, "parse_file", side_effect=AssertionError("full parse")):
+            with mock.patch.object(self.adapter, "_user_text", wraps=self.adapter._user_text) as probe:
+                self.assertEqual(self.adapter.find_log_files(), [self.wire])
+                self.assertEqual(probe.call_count, 1)
+
 
 class CodexAdapterTest(unittest.TestCase):
+    def test_worker_probe_skips_wrappers_and_stops_at_first_user(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            def message(text):
+                return {"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+                }}
+            write_jsonl(path, [
+                {"type": "session_meta", "payload": {"id": "session-a"}},
+                message("<environment_context>setup</environment_context>"),
+                message("ordinary task"),
+                message("super-rsi review later text"),
+            ])
+            adapter = CodexAdapter(Path(directory))
+            with mock.patch.object(adapter, "parse_file", side_effect=AssertionError("full parse")):
+                with mock.patch.object(adapter, "_user_text", wraps=adapter._user_text) as probe:
+                    self.assertEqual(adapter.find_log_files(), [path])
+                    self.assertEqual(probe.call_count, 3)
+
     def test_rollout_incremental_tail_and_sync_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             sessions = Path(directory) / "sessions"

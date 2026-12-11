@@ -85,14 +85,20 @@ def content_text(content, text_types: frozenset[str] = frozenset({"text"})) -> s
     return "\n".join(part for part in parts if part)
 
 
-def first_user_prompt(path: Path, parser) -> str:
+def first_user_prompt(path: Path, user_text) -> str:
+    """Read only through the first complete, meaningful user message."""
     try:
-        transcript, _ = parser(path, 0)
+        with path.open("rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break
+                for record in decode_records(line):
+                    text = user_text(record)
+                    if text and text.strip():
+                        return text
     except (OSError, ValueError):
         return ""
-    if not transcript:
-        return ""
-    return next((turn.text for turn in transcript.turns if turn.role == "user"), "")
+    return ""
 
 
 def is_worker_prompt(text: str) -> bool:

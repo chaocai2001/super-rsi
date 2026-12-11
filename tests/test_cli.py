@@ -330,14 +330,15 @@ class CliEndToEndTest(unittest.TestCase):
             args = build_parser().parse_args(["--home", str(root), "auto"])
             with mock.patch("super_rsi.cli.run_auto", return_value={}) as auto:
                 run(args)
-            self.assertEqual(set(auto.call_args.args[2]), {"kimi", "codex"})
+            self.assertEqual(auto.call_args.args[0], root)
+            self.assertEqual(set(auto.call_args.args[1]), {"kimi", "codex"})
             self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "codex")
             self.assertEqual([item.name for item in auto.call_args.kwargs["fallback_adapters"]], ["kimi"])
 
             args = build_parser().parse_args(["--home", str(root), "auto", "--source", "kimi"])
             with mock.patch("super_rsi.cli.run_auto", return_value={}) as auto:
                 run(args)
-            self.assertEqual(set(auto.call_args.args[2]), {"kimi"})
+            self.assertEqual(set(auto.call_args.args[1]), {"kimi"})
             self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "codex")
 
             args = build_parser().parse_args(["--home", str(root), "auto", "--reviewer", "kimi"])
@@ -368,14 +369,15 @@ class CliEndToEndTest(unittest.TestCase):
         args = build_parser().parse_args(["setup", "--no-notify"])
         self.assertFalse(args.notify)
 
-    def test_legacy_manual_learning_commands_are_removed(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            completed = subprocess.run([
-                sys.executable, "-m", "super_rsi.cli", "--home", directory,
-                "predict", "--data", "{}",
-            ], capture_output=True, text=True, check=False)
-            self.assertEqual(completed.returncode, 2)
-            self.assertIn("invalid choice", completed.stderr)
+    def test_removed_commands_are_rejected(self) -> None:
+        for command in ("predict", "migrate", "restore"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                completed = subprocess.run([
+                    sys.executable, "-m", "super_rsi.cli", "--home", directory,
+                    command,
+                ], capture_output=True, text=True, check=False)
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn("invalid choice", completed.stderr)
 
 
 if __name__ == "__main__":

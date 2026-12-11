@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from super_rsi.store import Store
+from super_rsi.store import SCHEMA_VERSION, Store
 
 
 def transcript_event(event_id="event_1", offset=0):
@@ -25,6 +25,56 @@ def transcript_event(event_id="event_1", offset=0):
 
 
 class StoreTest(unittest.TestCase):
+    def test_concurrent_initialization_rechecks_version_after_taking_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "state.db") as connection:
+                first_read = True
+                def execute(query, *args):
+                    nonlocal first_read
+                    if query == "PRAGMA user_version" and first_read:
+                        first_read = False
+                        old_version = connection.execute(query).fetchone()
+                        Store(root)
+                        result = mock.Mock()
+                        result.fetchone.return_value = old_version
+                        return result
+                    return connection.execute(query, *args)
+                delayed = mock.Mock(wraps=connection)
+                delayed.execute.side_effect = execute
+                Store._initialize(delayed)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+
+    def test_existing_database_opens_without_a_write_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = Store(root)
+            with store.transaction() as connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+                reopened = Store(root)
+                self.assertEqual(reopened.list_lessons(), [])
+
+    def test_unversioned_data_is_rejected_without_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "state.db") as connection:
+                connection.execute("CREATE TABLE lessons (lesson_id TEXT)")
+                connection.execute("INSERT INTO lessons VALUES ('existing')")
+            with self.assertRaisesRegex(ValueError, "unsupported database format"):
+                Store(root)
+            with sqlite3.connect(root / "state.db") as connection:
+                self.assertEqual(connection.execute("SELECT * FROM lessons").fetchall(), [("existing",)])
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(list(root.glob("*.before*")), [])
+
+    def test_unknown_database_version_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "state.db") as connection:
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+            with self.assertRaisesRegex(ValueError, "unsupported database format"):
+                Store(root)
+
     def test_initialization_closes_its_schema_connection(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

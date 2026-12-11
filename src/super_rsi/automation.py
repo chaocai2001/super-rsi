@@ -368,8 +368,9 @@ def _review_pending(
             applied = engine.apply_review(
                 review, event["event_id"], transcript.source, transcript.cwd,
             )
-            if skill_stop is not None:
-                skill_stop()
+            disabled = applied.get("disabled_lesson_ids", [])
+            if disabled and skill_stop is not None:
+                skill_stop(set(disabled))
             lesson = applied.get("lesson")
             reviews.append({
                 "event_id": event["event_id"],
@@ -443,8 +444,7 @@ def _notify_next_actions(root: Path, next_result: dict, dry_run: bool, notifier)
 
 
 def run_auto(
-    engine: LearningEngine,
-    manager: SkillManager,
+    root: Path,
     adapters: dict,
     workspace: Path | None,
     max_reviews: int = 5,
@@ -463,12 +463,11 @@ def run_auto(
         "timeout": timeout, "reviewer": reviewer, "notifier": notifier, "session_id": session_id,
         "review_adapter": review_adapter, "fallback_adapters": fallback_adapters, "repairer": repairer,
     }
-    if dry_run:
-        with preview_home(engine.store.root) as root:
-            preview_engine = LearningEngine(root)
-            preview_manager = SkillManager(root, preview_engine)
-            return _run_auto(preview_engine, preview_manager, adapters, workspace, **options)
-    return _run_auto(engine, manager, adapters, workspace, **options)
+    home = preview_home(root) if dry_run else nullcontext(root)
+    with home as selected_root:
+        engine = LearningEngine(selected_root)
+        manager = SkillManager(selected_root, engine)
+        return _run_auto(engine, manager, adapters, workspace, **options)
 
 
 @contextmanager
@@ -543,9 +542,9 @@ def _run_auto(
     lock = nullcontext() if dry_run else auto_lock(engine.store.root)
     skill_stops = {"changed": [], "attention": [], "errors": []}
     repairs = {"attempted": 0, "repaired": [], "archived": [], "errors": []}
-    def stop_invalid_skills():
+    def stop_invalid_skills(lesson_ids: set[str] | None = None):
         try:
-            outcome = manager.disable_invalid_skills()
+            outcome = manager.disable_invalid_skills(lesson_ids)
             for key in ("changed", "attention"):
                 for item in outcome.get(key, []):
                     if item not in skill_stops[key]:
@@ -580,15 +579,15 @@ def _run_auto(
         if not dry_run:
             primary = review_adapter or next(iter(adapters.values()), None)
             repairs = _repair_one(engine, [primary, *fallbacks] if primary else fallbacks, repairer, unavailable_reviewers)
-            stop_invalid_skills()
-        curated = {"changed": []} if dry_run else manager.curate()
+            disabled = {item["lesson_id"] for kind in ("repaired", "archived") for item in repairs[kind]}
+            if disabled:
+                stop_invalid_skills(disabled)
         next_result = next_actions(engine, manager)
         notification = _notify_next_actions(engine.store.root, next_result, dry_run, notifier)
     return {
         "dry_run": dry_run,
         "workspace": str(workspace) if workspace else None,
         "sources": results,
-        "curated": curated["changed"],
         "next": next_result,
         "notification": notification,
         "repairs": repairs,

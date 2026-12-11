@@ -10,8 +10,8 @@ from unittest import mock
 from super_rsi.adapters.base import Transcript, Turn
 from super_rsi.engine import LearningEngine
 from super_rsi.review import (
-    ReviewUnavailableError, apply_review, build_review_prompt, extract_json_object,
-    pending_transcript_events, review_with_failover, run_review_worker,
+    ReviewUnavailableError, build_review_prompt, extract_json_object,
+    review_with_failover, run_review_worker,
 )
 from super_rsi.schema import EvidenceError, ValidationError
 
@@ -123,17 +123,17 @@ class ReviewTest(unittest.TestCase):
                     "source_file": "wire.jsonl", "turns": [{"role": "user", "text": "test", "timestamp": ""}],
                 },
             })
-            self.assertEqual(len(pending_transcript_events(engine.store.root)), 1)
-            result = apply_review(engine, review, "event_source", "kimi", "/synthetic/project")
+            self.assertEqual(len(engine.store.pending_transcripts()), 1)
+            result = engine.apply_review(review, "event_source", "kimi", "/synthetic/project")
             self.assertEqual(result["review_id"], "event_source")
             self.assertEqual(result["lesson"]["status"], "provisional")
-            repeated = apply_review(engine, review, "event_source")
+            repeated = engine.apply_review(review, "event_source")
             self.assertTrue(repeated["already_applied"])
             usages = engine.store.list_usage()
             self.assertEqual(len(usages), 1)
             self.assertEqual(usages[0]["harness"], "kimi")
             self.assertEqual(usages[0]["observation_summary"], "collected 0")
-            self.assertEqual(pending_transcript_events(engine.store.root), [])
+            self.assertEqual(engine.store.pending_transcripts(), [])
 
     def test_worker_cannot_override_transcript_session_or_project(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -147,7 +147,7 @@ class ReviewTest(unittest.TestCase):
                 },
             })
             with self.assertRaisesRegex(EvidenceError, "does not match"):
-                apply_review(engine, {
+                engine.apply_review({
                     "task_id": "task", "session_id": "fake-session",
                     "applications": [], "lesson": None,
                 }, "event_source", project="/fake/project")
@@ -186,12 +186,12 @@ class ReviewTest(unittest.TestCase):
                 },
             })
             review = extract_json_object('{"task_id":"task-a","session_id":"session-a","lesson":null,"applications":[]}')
-            result = apply_review(engine, review, "event_empty")
+            result = engine.apply_review(review, "event_empty")
             self.assertEqual(result["review_id"], "event_empty")
             self.assertEqual(engine.store.list_usage(), [])
             self.assertEqual(engine.store.list_lessons(), [])
-            self.assertEqual(pending_transcript_events(engine.store.root), [])
-            self.assertTrue(apply_review(engine, review, "event_empty")["already_applied"])
+            self.assertEqual(engine.store.pending_transcripts(), [])
+            self.assertTrue(engine.apply_review(review, "event_empty")["already_applied"])
 
 
 if __name__ == "__main__":

@@ -33,13 +33,13 @@ class LearningEngineTest(unittest.TestCase):
             "applications": [],
         }
 
-    def legacy_lesson(self, project: str, privacy_scope: str = "project") -> dict:
-        candidate = self.candidate_review("legacy")["lesson"]
+    def public_lesson(self) -> dict:
+        candidate = self.candidate_review("public")["lesson"]
         lesson = {
             "lesson_id": lesson_fingerprint(candidate["statement"], candidate["scope"]),
             "statement": candidate["statement"], "scope": candidate["scope"],
             "status": "provisional", "required_capabilities": [],
-            "privacy_scope": privacy_scope, "project": project,
+            "privacy_scope": "user", "project": None,
             "created_at": "2026-01-01T00:00:00Z",
         }
         self.engine.store.create_lesson(lesson)
@@ -242,20 +242,9 @@ class LearningEngineTest(unittest.TestCase):
             recalled = self.engine.recall("test collection", project=project)
             self.assertEqual([item["lesson_id"] for item in recalled], [lesson["lesson_id"]])
 
-    def test_legacy_identity_is_reused_only_in_its_private_project(self) -> None:
-        legacy = self.legacy_lesson("project-a")
-        self.assertEqual(legacy["lesson_id"], "lesson_4e575f7dc037d542034f")
-        self.engine.recall("test collection", project="project-a", task_id="a", session_id="a")
-        same_project = self.engine.apply_review(self.candidate_review("a"), project="project-a")["lesson"]
-        other_project = self.engine.apply_review(self.candidate_review("b"), project="project-b")["lesson"]
-        self.assertEqual(same_project["lesson_id"], legacy["lesson_id"])
-        self.assertNotEqual(other_project["lesson_id"], legacy["lesson_id"])
-        self.assertEqual(other_project["project"], "project-b")
-        self.assertEqual(self.engine.store.usage_for_session("a", recalled_only=True)[0]["lesson_id"], legacy["lesson_id"])
-        self.assertEqual(len(self.history(legacy["lesson_id"])), 1)
 
-    def test_private_candidate_does_not_reuse_public_legacy_identity(self) -> None:
-        public = self.legacy_lesson("project-a", privacy_scope="user")
+    def test_private_candidate_keeps_separate_public_identity(self) -> None:
+        public = self.public_lesson()
         private = self.engine.apply_review(self.candidate_review("a"), project="project-a")["lesson"]
         self.assertNotEqual(private["lesson_id"], public["lesson_id"])
         self.assertEqual(private["privacy_scope"], "project")
@@ -267,7 +256,7 @@ class LearningEngineTest(unittest.TestCase):
         other = self.engine.apply_review(self.candidate_review("b"), project="project-b")
         other_usage = self.engine.store.usage_for_review(other["review_id"])[0]
         self.engine.store.add_usage({
-            **other_usage, "usage_id": "legacy-cross-project", "lesson_id": lesson["lesson_id"],
+            **other_usage, "usage_id": "cross-project", "lesson_id": lesson["lesson_id"],
         })
         self.engine.recall("test collection", project="project-a", task_id="c", session_id="c")
         self.engine.apply_review({
@@ -326,8 +315,7 @@ class LearningEngineTest(unittest.TestCase):
         self.assertEqual(len(self.engine.store.list_usage()), usages_before + 1)
         self.assertEqual(self.engine.store.get_lesson(lesson["lesson_id"])["status"], "archived")
 
-    def test_replay_returns_persisted_legacy_lesson_despite_changed_input(self) -> None:
-        legacy = self.legacy_lesson("project-a")
+    def test_replay_returns_persisted_lesson_despite_changed_input(self) -> None:
         self.engine.store.save_transcript({
             "event_id": "source-a", "source": "codex", "start_offset": 0, "end_offset": 100,
             "created_at": "2026-01-01T00:00:00Z",
@@ -340,13 +328,44 @@ class LearningEngineTest(unittest.TestCase):
         replay = self.engine.apply_review({"lesson": {"statement": "different"}}, "source-a")
         self.assertTrue(replay["already_applied"])
         self.assertEqual(replay["review_id"], first["review_id"])
-        self.assertEqual(replay["lesson"]["lesson_id"], legacy["lesson_id"])
+        self.assertEqual(replay["lesson"]["lesson_id"], first["lesson"]["lesson_id"])
         self.assertEqual(len(self.engine.store.list_usage()), 1)
 
     def test_recall_with_no_matches_leaves_no_usage_record(self) -> None:
         self.lesson()
         self.assertEqual(self.engine.recall("unrelated", task_id="b", session_id="b"), [])
         self.assertEqual(self.engine.store.usage_for_session("b"), [])
+
+    def test_query_can_run_while_another_connection_holds_a_write_transaction(self) -> None:
+        lesson = self.lesson()
+        original_connect = self.engine.store._connect
+        def connect():
+            connection = original_connect()
+            connection.execute("PRAGMA busy_timeout = 50")
+            return connection
+        with original_connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(self.engine.store, "_connect", side_effect=connect):
+                self.assertEqual(self.engine.recall("test")[0]["lesson_id"], lesson["lesson_id"])
+            writer.rollback()
+
+    def test_recorded_recall_rechecks_rules_disabled_after_selection(self) -> None:
+        lesson = self.lesson()
+        original = self.engine.store.recall_lessons
+        def candidates(*args):
+            selected = original(*args)
+            self.engine.archive(lesson["lesson_id"])
+            return selected
+        with mock.patch.object(self.engine.store, "recall_lessons", side_effect=candidates):
+            self.assertEqual(self.engine.recall("test", task_id="b", session_id="b"), [])
+        self.assertEqual(self.engine.store.usage_for_session("b"), [])
+
+    def test_next_repair_uses_filtered_candidates_without_reading_all_lessons(self) -> None:
+        lesson = self.lesson()
+        lesson["status"] = "quarantined"
+        self.engine.store.save_lesson(lesson)
+        with mock.patch.object(self.engine.store, "list_lessons", side_effect=AssertionError("full scan")):
+            self.assertEqual(self.engine.next_repair()["lesson_id"], lesson["lesson_id"])
 
     def test_one_recall_retains_each_later_result_in_the_same_session(self) -> None:
         lesson = self.lesson()

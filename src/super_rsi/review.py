@@ -6,9 +6,7 @@ import time
 from pathlib import Path
 
 from .adapters.base import WORKER_PROMPT_PREFIX, Transcript, Turn, render_transcript
-from .engine import LearningEngine
 from .schema import ValidationError
-from .store import Store
 
 
 class ReviewUnavailableError(RuntimeError):
@@ -149,19 +147,3 @@ def transcript_from_event(event: dict) -> Transcript:
         source_file=payload["source_file"],
         turns=[Turn(**turn) for turn in payload["turns"]],
     )
-
-
-def pending_transcript_events(
-    root: Path, respect_backoff: bool = False, source: str | None = None, session_id: str | None = None,
-) -> list[dict]:
-    return Store(root).pending_transcripts(source, session_id, respect_backoff)
-
-
-def apply_review(
-    engine: LearningEngine,
-    review: dict,
-    review_event_id: str | None = None,
-    harness: str = "manual",
-    project: str = "default",
-) -> dict:
-    return engine.apply_review(review, review_event_id, harness, project)

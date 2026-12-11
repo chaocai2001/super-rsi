@@ -8,8 +8,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .database_upgrade import initialize_database
-from .util import canonical_json, read_json
+from .util import canonical_json
+
+SCHEMA_VERSION = 1
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -110,10 +111,8 @@ CREATE TABLE IF NOT EXISTS skill_registry (
     agent_created INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL,
     published_at TEXT,
-    last_used_at TEXT,
     locked INTEGER NOT NULL DEFAULT 0,
-    pinned INTEGER NOT NULL DEFAULT 0,
-    archived_at TEXT
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS exports (
     export_key TEXT PRIMARY KEY,
@@ -136,7 +135,33 @@ class Store:
         self.path = root / "state.db"
         self._local = threading.local()
         with closing(self._connect()) as connection:
-            initialize_database(connection, self.path, SCHEMA)
+            self._initialize(connection)
+
+    @staticmethod
+    def _initialize(connection: sqlite3.Connection) -> None:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        if version != 0:
+            raise ValueError("unsupported database format; use a current-format or empty data directory")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            # Another process may have initialized this empty database while we waited.
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                connection.commit()
+                return
+            tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            if version != 0 or tables:
+                raise ValueError("unsupported database format; use a current-format or empty data directory")
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
@@ -164,8 +189,6 @@ class Store:
         finally:
             connection.close()
             self._local.connection = None
-
-    locked = transaction
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
@@ -340,14 +363,24 @@ class Store:
             raise KeyError(f"lesson not found: {lesson_id}")
         return self._decode(row, ("scope", "required_capabilities"))
 
-    def project_lesson(self, lesson_id: str, project: str) -> dict[str, Any] | None:
+    def replacement_for(self, lesson_id: str) -> dict[str, Any] | None:
         with self.read() as connection:
             row = self._one(
                 connection,
-                "SELECT * FROM lessons WHERE lesson_id = ? AND privacy_scope = 'project' AND project = ?",
-                (lesson_id, project),
+                "SELECT * FROM lessons WHERE replaces_lesson_id = ?",
+                (lesson_id,),
             )
         return self._decode(row, ("scope", "required_capabilities"))
+
+    def repair_candidates(self, now: float) -> list[dict[str, Any]]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM lessons AS parent WHERE status = 'quarantined' "
+                "AND repair_attempts < 3 AND repair_after <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM lessons AS child WHERE child.replaces_lesson_id = parent.lesson_id) "
+                "ORDER BY updated_at, lesson_id", (now,),
+            ).fetchall()
+        return [self._decode(row, ("scope", "required_capabilities")) for row in rows]
 
     def list_lessons(self) -> list[dict[str, Any]]:
         with self.read() as connection:
@@ -482,10 +515,8 @@ class Store:
             "agent_created": False,
             "state": "active",
             "published_at": None,
-            "last_used_at": None,
             "locked": False,
             "pinned": False,
-            "archived_at": None,
         }
         unknown = set(changes) - set(defaults)
         if unknown:
@@ -505,21 +536,6 @@ class Store:
                 (skill_name, *(record[column] for column in columns)),
             )
             return record
-
-    def write_registry(self, registry: dict[str, Any]) -> None:
-        with self.transaction() as connection:
-            connection.execute("DELETE FROM skill_registry")
-            for name, record in registry.get("skills", {}).items():
-                connection.execute(
-                    "INSERT INTO skill_registry(skill_name, current_revision, package_hash, agent_created, state, "
-                    "published_at, last_used_at, locked, pinned, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        name, record.get("current_revision"), record.get("package_hash"),
-                        int(record.get("agent_created", False)), record.get("state", "active"),
-                        record.get("published_at"), record.get("last_used_at"), int(record.get("locked", False)),
-                        int(record.get("pinned", False)), record.get("archived_at"),
-                    ),
-                )
 
     def exports(self) -> dict[str, Any]:
         with self.read() as connection:
@@ -546,24 +562,3 @@ class Store:
                 f"ON CONFLICT(export_key) DO UPDATE SET {assignments}",
                 (export_key, *(record[column] for column in columns)),
             )
-
-    def write_exports(self, exports: dict[str, Any]) -> None:
-        with self.transaction() as connection:
-            connection.execute("DELETE FROM exports")
-            for key, record in exports.items():
-                connection.execute(
-                    "INSERT INTO exports(export_key, harness, skill_name, revision_id, package_hash, destination, "
-                    "destination_hash, state, exported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        key, record["harness"], record["skill_name"], record["revision_id"], record["package_hash"],
-                        record["destination"], record["destination_hash"], record["state"], record["exported_at"],
-                    ),
-                )
-
-    def import_cursors(self, old_root: Path) -> None:
-        path = old_root / "cursors.json"
-        if not path.is_file():
-            return
-        state = read_json(path)
-        for source_file, record in state.get("files", {}).items():
-            self.commit_cursor(source_file, int(record["offset"]), record.get("session_id", ""))
