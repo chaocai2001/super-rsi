@@ -2,6 +2,8 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
+版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
 ## 日志 → Lesson → Skill：一分钟看懂
@@ -350,4 +352,4 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 .venv/bin/python -m compileall -q src tests
 ```
 
-测试覆盖 SQLite 事务与幂等、日志适配、UsageRecord 状态门控、后台自动化、旧 SQLite/JSON 迁移、CLI 端到端、Skill 发布/回滚和隔离评测。
+测试覆盖 SQLite 事务与幂等、日志适配、UsageRecord 状态门控、后台自动化、当前数据格式校验、CLI 端到端、Skill 发布/回滚和隔离评测。
