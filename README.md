@@ -4,7 +4,7 @@
 
 当前版本：**0.6.1**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.1)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-0.6.1 修复内部学习会话反复进入经验提取的问题：排除 Super-RSI 评审、修订、学习调度及 super-memory 蒸馏会话，并在评审旧积压时重新检查。普通任务中的命令讨论和打印示例继续正常处理。从 0.6.0 升级沿用现有数据库和历史记录。
+0.6.1 修复内部学习会话反复进入经验提取的问题：排除 Super-RSI 评审、修订、学习调度及 [super-memory](https://github.com/chaocai2001/super-memory) 蒸馏会话，并在评审旧积压时重新检查。普通任务中的命令讨论和打印示例继续正常处理。从 0.6.0 升级沿用现有数据库和历史记录。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -72,7 +72,7 @@ flowchart TD
 
 评审和修订子进程继承 `SUPER_RSI_WORKER=1`，其 SessionEnd 钩子及嵌套 `auto` 调用直接退出，避免递归启动学习。Codex 继续使用 `--ephemeral`。这些保护不需要会话黑名单或数据库结构变更。
 
-Super-RSI 也会排除 super-memory 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
+Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
 
 ### Lesson：经验如何获得、失去信任
 
@@ -237,7 +237,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 `--query` 可以重复，建议一次提供 2–3 个中英文或同义改写；已有的单查询命令继续可用。Python 接口 `LearningEngine.recall` 同样接受字符串或字符串列表。结果按 Lesson 去重，每条经验取各查询中的最高匹配分。
 
-检索逻辑复用 super-memory 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。它不会自动翻译，因此中文查询需要由 Agent 补充英文改写，才能匹配纯英文经验。
+检索逻辑复用 [super-memory](https://github.com/chaocai2001/super-memory) 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。它不会自动翻译，因此中文查询需要由 Agent 补充英文改写，才能匹配纯英文经验。
 
 将示例中的 project 替换为日志中使用的实际项目标识或完整目录路径；`--capability` 只填写当前可用的能力，可以重复。任务、会话和 harness 也必须使用实际值。
 
@@ -252,7 +252,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 默认只召回当前 project 和人工公开的 user 级经验。跨项目召回必须显式添加 `--include-other-projects`。
 
-声明性事实、偏好和项目约定由各自的记忆系统负责。例如 super-memory 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
+声明性事实、偏好和项目约定由各自的记忆系统负责。例如 [super-memory](https://github.com/chaocai2001/super-memory) 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
 
 ## 隔离、自动修订与归档
 

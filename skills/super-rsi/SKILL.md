@@ -23,7 +23,7 @@ Results are deduplicated by Lesson, taking the highest score across query varian
 
 Supplying task and session context records one `recalled` UsageRecord per final returned Lesson, deduplicated across query variants. No matching lessons means no usage records. Without task context, recall is a read-only query. Later reviews append result records referencing the actual recalled usage record; they do not overwrite recall history.
 
-Treat `provisional_hypothesis` results as uncertain and `verified_rule` results as externally supported. Do not force a lesson into the task when its scope does not apply. Quarantined and archived lessons are excluded from default recall; do not bypass that exclusion. Declarative knowledge, preferences, and project conventions belong to other tools such as the super-memory Skill; Super-RSI does not call them.
+Treat `provisional_hypothesis` results as uncertain and `verified_rule` results as externally supported. Do not force a lesson into the task when its scope does not apply. Quarantined and archived lessons are excluded from default recall; do not bypass that exclusion. Declarative knowledge, preferences, and project conventions belong to other tools such as the [super-memory](https://github.com/chaocai2001/super-memory) Skill; Super-RSI does not call them.
 
 ## During and after the task
 
@@ -33,7 +33,7 @@ Run `super-rsi auto` when the user asks to learn or digest sessions. It incremen
 
 When creating a dedicated learning-only chat, start its first actual task message with `super-rsi learning` followed by whitespace and the task description. This reserved prefix excludes that chat from learning, alongside the `super-rsi review` prefix used by internal review and repair workers. Actual shell-tool invocations of `super-rsi auto` also exclude the entire chat, including earlier pending segments, even without the prefix. Merely discussing or printing the command does not exclude a chat. Keep the reserved prefix for dynamic calls that cannot be identified statically. Internal workers inherit `SUPER_RSI_WORKER=1`; their SessionEnd hooks and nested `auto` calls exit without starting more learning. Do not set this variable for an ordinary task.
 
-Super-Memory digest workers are also excluded, including the `super-memory digest` prefix, its historical Chinese worker prompt, and Codex descendants whose parent relationships are available in the logs. Ordinary discussion or quotation of these prompts remains eligible. Log collection and pending review apply the same exclusion rules; existing learned history is retained.
+[Super-Memory](https://github.com/chaocai2001/super-memory) digest workers are also excluded, including the `super-memory digest` prefix, its historical Chinese worker prompt, and Codex descendants whose parent relationships are available in the logs. Ordinary discussion or quotation of these prompts remains eligible. Log collection and pending review apply the same exclusion rules; existing learned history is retained.
 
 Run `super-rsi next` to see whether anything needs attention.
 
