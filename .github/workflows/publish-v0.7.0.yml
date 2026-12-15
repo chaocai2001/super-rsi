@@ -11,7 +11,7 @@ permissions:
 jobs:
   publish:
     if: github.repository == 'chaocai2001/super-rsi'
-    runs-on: macos-latest
+    runs-on: macos-13
     timeout-minutes: 15
     permissions:
       contents: write
