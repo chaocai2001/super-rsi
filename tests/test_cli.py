@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from super_rsi.cli import build_parser, run
 from super_rsi.engine import LearningEngine
 from super_rsi.skills import SkillManager
 from super_rsi.store import Store
+from super_rsi.util import utc_now
 
 
 def write_rollout(path: Path, workspace: Path, session: str, output: str) -> None:
@@ -22,7 +24,7 @@ def write_rollout(path: Path, workspace: Path, session: str, output: str) -> Non
         {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": f"verify tests in {session}"},
         ]}},
-        {"type": "response_item", "payload": {"type": "function_call_output", "output": output}},
+        {"type": "response_item", "timestamp": utc_now(), "payload": {"type": "function_call_output", "output": output}},
     ]
     path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
 
@@ -224,6 +226,60 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertFalse((home / "skills" / "testing-verification").exists())
             self.assertNotIn("supermemory_ready", call("doctor", "--json"))
 
+    def test_claude_and_opencode_auto_run_end_to_end(self) -> None:
+        for source in ("claude", "opencode"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                home = root / "home"
+                session_id = f"{source}-session"
+                worker = root / f"fake-{source}"
+                worker.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json,os,re,sys\n"
+                    "assert os.environ['SUPER_RSI_WORKER']=='1'\n"
+                    "session=re.search(r'# Session: ([^\\n]+)',sys.argv[-1]).group(1)\n"
+                    "print(json.dumps({'task_id':'task-'+session,'session_id':session,'applications':[],'lesson':None}))\n"
+                )
+                worker.chmod(0o755)
+                if source == "claude":
+                    data = root / "claude"
+                    path = data / "projects" / "project" / f"{session_id}.jsonl"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps({
+                        "type": "user", "cwd": str(root.resolve()), "timestamp": "2026-12-15T10:00:00Z",
+                        "message": {"role": "user", "content": "verify tests"},
+                    }) + "\n")
+                    option = "--claude-home"
+                    environment = {**os.environ, "CLAUDE_BIN": str(worker)}
+                else:
+                    data = root / "opencode"
+                    data.mkdir()
+                    with sqlite3.connect(data / "opencode.db") as conn:
+                        conn.executescript("""
+                            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+                            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+                            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+                        """)
+                        conn.execute("INSERT INTO session_v2 VALUES (?, NULL, 'task', ?, 1000, 1000)", (session_id, str(root.resolve())))
+                        conn.execute("INSERT INTO session_message VALUES ('msg_user', ?, 'user', 1, 1000, 1000, '{}')", (session_id,))
+                        conn.execute("INSERT INTO session_part VALUES ('msg_user', ?, 0, 'text', NULL, 1000, 1000, ?)", (
+                            session_id, json.dumps({"type": "text", "text": "verify tests"}),
+                        ))
+                    option = "--opencode-data"
+                    environment = {**os.environ, "OPENCODE_BIN": str(worker)}
+                completed = subprocess.run([
+                    sys.executable, "-m", "super_rsi.cli", "--home", str(home),
+                    option, str(data), "auto", "--source", source, "--idle-seconds", "0", "--json",
+                ], capture_output=True, text=True, env=environment)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                result = json.loads(completed.stdout)["sources"][0]
+                self.assertEqual((result["source"], result["reviewer"], result["reviewed"]), (source, source, 1))
+                store = Store(home)
+                self.assertEqual(store.pending_transcripts(), [])
+                stored = store.get_transcript(result["reviews"][0]["event_id"])
+                self.assertEqual(stored["payload"]["source"], source)
+                self.assertEqual(stored["payload"]["session_id"], session_id)
+
     def test_auto_command_calls_repair_worker_and_replay_does_not_repeat_revision(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -364,6 +420,25 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()})
             self.assertFalse((home / "state.db").exists())
 
+    def test_doctor_uses_explicit_harness_directory_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = build_parser().parse_args([
+                "--home", str(root / "rsi"), "--kimi-home", str(root / "kimi"),
+                "--codex-sessions", str(root / "codex"), "--claude-home", str(root / "claude"),
+                "--opencode-data", str(root / "opencode"), "doctor", "--json",
+            ])
+            self.assertTrue(all(not item["sessions_ready"] for item in run(args)["checks"]))
+            for path in ("kimi/sessions", "codex", "claude/projects", "opencode/storage/session"):
+                (root / path).mkdir(parents=True)
+            for name in ("kimi", "claude"):
+                skill = root / name / "skills" / "super-rsi" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.touch()
+            checks = {item["harness"]: item for item in run(args)["checks"]}
+            self.assertTrue(all(item["sessions_ready"] for item in checks.values()))
+            self.assertTrue(all(checks[name]["skills_installed"] for name in ("kimi", "claude")))
+
     def test_auto_default_timeout_is_ten_minutes(self) -> None:
         args = build_parser().parse_args(["auto"])
         self.assertEqual(args.timeout_seconds, 600)
@@ -375,21 +450,24 @@ class CliEndToEndTest(unittest.TestCase):
     def test_auto_uses_saved_reviewer_and_all_log_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            config = {"sources": ["kimi", "codex"], "reviewer": "codex", "fallback_reviewers": ["kimi"]}
+            config = {
+                "sources": ["kimi", "codex", "claude", "opencode"],
+                "reviewer": "opencode", "fallback_reviewers": ["claude"],
+            }
             (root / "setup.json").write_text(json.dumps(config))
             args = build_parser().parse_args(["--home", str(root), "auto"])
             with mock.patch("super_rsi.cli.run_auto", return_value={}) as auto:
                 run(args)
             self.assertEqual(auto.call_args.args[0], root)
-            self.assertEqual(set(auto.call_args.args[1]), {"kimi", "codex"})
-            self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "codex")
-            self.assertEqual([item.name for item in auto.call_args.kwargs["fallback_adapters"]], ["kimi"])
+            self.assertEqual(set(auto.call_args.args[1]), {"kimi", "codex", "claude", "opencode"})
+            self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "opencode")
+            self.assertEqual([item.name for item in auto.call_args.kwargs["fallback_adapters"]], ["claude"])
 
             args = build_parser().parse_args(["--home", str(root), "auto", "--source", "kimi"])
             with mock.patch("super_rsi.cli.run_auto", return_value={}) as auto:
                 run(args)
             self.assertEqual(set(auto.call_args.args[1]), {"kimi"})
-            self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "codex")
+            self.assertEqual(auto.call_args.kwargs["review_adapter"].name, "opencode")
 
             args = build_parser().parse_args(["--home", str(root), "auto", "--reviewer", "kimi"])
             with mock.patch("super_rsi.cli.run_auto", return_value={}) as auto:

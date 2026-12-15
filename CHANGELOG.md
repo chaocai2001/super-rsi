@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.7.0] - 2026-12-15
+
+### 新增
+
+- Claude Code 与 OpenCode 支持完整日志学习、评审及备用评审、SessionEnd/session.idle 自动触发、定时学习、修订和评测流程。
+- Claude Code 适配项目 JSONL 增量日志；OpenCode 适配当前及旧版 SQLite 存储和旧版 JSON 存储，并按 turn 内容生成增量。
+- 新增 `--claude-home`、`--opencode-data` 以及 `CLAUDE_BIN`、`OPENCODE_BIN` 配置入口；四种 harness 均可作为 `--source`、`--reviewer` 和 `--fallback-reviewer`。
+- OpenCode 安装独立的 `session.idle` 插件，保留其他配置和插件；内部 worker 与 super-memory 派生会话继续排除。
+
+### 修复
+
+- 指定工作区同时过滤已同步积压；召回与结果按日志时间验证，事后召回不能形成事前使用证据。
+- 回滚恢复被还原版本的规则引用并拒绝重新启用失效规则；公开副本保留继承证据，未知反馈不再造成错误降级。
+- 评测只比较双方均有确定结果的用例，无有效配对时返回 UNVERIFIABLE；同一 harness 的多个导出目的地分别管理和停用。
+- Claude 前置空元数据不再遮蔽项目路径；OpenCode 纯改名不重放证据，工具错误文本保留，SQLite/JSON 迁移去重，普通会话改名不触发内部会话误判。
+- OpenCode 待评审状态只检查目标会话及父会话，避免全库重复扫描；插件冲突在写入前检查，launchd 保存评审器路径，doctor 使用显式日志目录。
+
+### 验证
+
+- 287 项测试通过，覆盖四种日志适配器、时间证据、工作区隔离、回滚恢复、配对评测、公开证据和多个导出副本。
+- 15 项审查问题均通过独立合成场景复验；四种 harness 的重复运行均不再次调用评审器，内部会话及旧内部积压的评审调用均为零。
+- 重新安装后四种 Skill 与源码一致，launchd RunAtLoad 实跑退出码为零；Claude/OpenCode 日志完成真实后台学习，数据库完整性检查通过。
+
+### 发布文件
+
+- `super_rsi-0.7.0-py3-none-any.whl`：Python 3.11+ 的 CLI 安装包。
+- `SHA256SUMS`：安装包的 SHA-256 校验值。
+- 完整安装脚本和元 Skill 位于该标签的源码包中。
+
+### 升级说明
+
+从 0.6.1 更新源码并运行 `./install.sh --force`，继续使用原有 `state.db`、评审顺序和历史记录，不需要数据库迁移。自动安装会检测四种 harness，并为新来源安装钩子或插件。
+
 ## [0.6.1] - 2026-12-15
 
 修复内部学习会话反复进入经验提取的问题，保留普通任务日志的处理和既有经验历史。
@@ -69,5 +102,6 @@
 
 旧版本数据不能直接交给 0.6.0 打开。已有安装应先停用后台学习并备份，在离线整理和完整性检查通过后再切换；也可以使用新的空数据目录。运行时不分发历史转换工具。
 
+[0.7.0]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.0
 [0.6.1]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.1
 [0.6.0]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.0

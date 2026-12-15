@@ -178,8 +178,9 @@ def render_transcript(transcript: Transcript, max_chars: int = 24000) -> str:
         "",
     ]
     labels = {"user": "USER", "assistant": "ASSISTANT", "tool": "TOOL CALL", "tool_output": "TOOL OUT"}
-    for turn in transcript.turns:
-        lines.append(f"{labels.get(turn.role, turn.role.upper())}: {turn.text}")
+    for index, turn in enumerate(transcript.turns, start=1):
+        label = labels.get(turn.role, turn.role.upper())
+        lines.append(f"[turn {index}, {turn.timestamp or 'time unknown'}] {label}: {turn.text}")
     body = "\n\n".join(lines)
     if len(body) <= max_chars:
         return body

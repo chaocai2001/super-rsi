@@ -500,6 +500,25 @@ class AutomationTest(unittest.TestCase):
                 {str((root / "project-a").resolve()), str((root / "project-b").resolve())},
             )
 
+    def test_explicit_workspace_limits_previously_synced_pending_reviews(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            adapters = {"codex": CodexAdapter(root / "sessions")}
+            for name in ("project-a", "project-b"):
+                write_rollout(root / "sessions" / f"{name}.jsonl", root / name, name)
+            run_auto(home, adapters, None, idle_seconds=0, max_reviews=0)
+            reviewed = []
+
+            def reviewer(adapter, transcript, **kwargs):
+                reviewed.append(transcript.session_id)
+                return {"task_id": "task", "session_id": transcript.session_id, "applications": [], "lesson": None}
+
+            run_auto(home, adapters, root / "project-a", idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(reviewed, ["project-a"])
+            pending = automation.Store(home).pending_transcripts()
+            self.assertEqual([event["payload"]["session_id"] for event in pending], ["project-b"])
+
     def test_auto_session_filter_does_not_review_other_active_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -749,6 +768,7 @@ class AutomationTest(unittest.TestCase):
             root = Path(directory)
             kimi = root / "custom-kimi"
             claude = root / "custom-claude"
+            (claude / "projects").mkdir(parents=True)
             with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(kimi), "CLAUDE_CONFIG_DIR": str(claude)}):
                 result = setup(root / "home", Path(__file__).parents[1], root, ["kimi", "claude"])
                 targets = {item["harness"]: item["target"] for item in result["actions"] if item["action"] == "install_skill"}
@@ -832,6 +852,62 @@ class AutomationTest(unittest.TestCase):
                 automation.SKILL_ROOTS.clear()
                 automation.SKILL_ROOTS.update(original_roots)
 
+    def test_claude_and_opencode_hooks_install_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original_roots = automation.SKILL_ROOTS.copy()
+            automation.SKILL_ROOTS["claude"] = root / "claude" / "skills"
+            automation.SKILL_ROOTS["opencode"] = root / "opencode" / "skills"
+            try:
+                settings = root / "claude" / "settings.json"
+                settings.parent.mkdir(parents=True)
+                settings.write_text(json.dumps({"hooks": {"Notification": [{"hooks": []}]}}))
+                other_plugin = root / "opencode" / "plugins" / "other.js"
+                other_plugin.parent.mkdir(parents=True)
+                other_plugin.write_text("export default {}\n")
+                selected = ["claude", "opencode"]
+                first = setup(root / "home", Path(__file__).parents[1], root, selected, force=True)
+                second = setup(root / "home", Path(__file__).parents[1], root, selected, force=True)
+                document = json.loads(settings.read_text())
+                self.assertEqual(len(document["hooks"]["SessionEnd"]), 1)
+                self.assertIn("Notification", document["hooks"])
+                hook = document["hooks"]["SessionEnd"][0]["hooks"][0]
+                self.assertIn("session-end --source claude", hook["command"])
+                plugin = root / "opencode" / "plugins" / "super-rsi.js"
+                content = plugin.read_text()
+                self.assertIn('event.type !== "session.idle"', content)
+                self.assertIn('"session-end", "--source", "opencode", "--data"', content)
+                self.assertNotIn("__SUPER_RSI_COMMAND__", content)
+                self.assertEqual(other_plugin.read_text(), "export default {}\n")
+                self.assertEqual(first["config"]["sources"], selected)
+                self.assertTrue(all(
+                    action["action"] == "session_hook_already_installed"
+                    for action in second["actions"] if action["harness"] in selected
+                    and action["action"] != "install_skill"
+                ))
+            finally:
+                automation.SKILL_ROOTS.clear()
+                automation.SKILL_ROOTS.update(original_roots)
+
+    def test_plugin_conflict_precedes_any_install_and_requires_force(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config"
+            plugin = config / "opencode" / "plugins" / "super-rsi.js"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("// user customization\n")
+            project = Path(__file__).parents[1]
+            environment = {"CLAUDE_CONFIG_DIR": str(root / "claude"), "XDG_CONFIG_HOME": str(config)}
+            with mock.patch.dict(os.environ, environment):
+                with self.assertRaisesRegex(EvidenceError, "--force"):
+                    setup(root / "state", project, root, ["claude", "opencode"])
+                self.assertEqual(plugin.read_text(), "// user customization\n")
+                self.assertFalse((root / "claude").exists())
+                self.assertFalse((config / "opencode" / "skills").exists())
+                self.assertFalse((root / "state" / "setup.json").exists())
+                setup(root / "state", project, root, ["opencode"], force=True)
+                self.assertIn("SuperRSIPlugin", plugin.read_text())
+
     def test_setup_rejects_unknown_reviewer_before_installing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -884,14 +960,40 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(document["StartInterval"], 300)
             self.assertNotIn("--workspace", document["ProgramArguments"])
 
-    def test_skill_only_harness_does_not_schedule_unsupported_log_learning(self) -> None:
+    def test_launchd_uses_reviewers_found_at_setup_in_a_fresh_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binaries = root / "custom bin"
+            binaries.mkdir()
+            for name in ("claude", "backup-kimi"):
+                executable = binaries / name
+                executable.write_text("#!/bin/sh\nexit 0\n")
+                executable.chmod(0o755)
+            environment = {
+                "CLAUDE_CONFIG_DIR": str(root / "claude"), "PATH": str(binaries),
+                "CLAUDE_BIN": "", "KIMI_BIN": str(binaries / "backup-kimi"),
+            }
+            with mock.patch.dict(os.environ, environment), mock.patch.object(
+                automation.subprocess, "run", return_value=mock.Mock(returncode=0),
+            ):
+                result = setup(
+                    root / "rsi", Path(__file__).parents[1], root, ["claude"], schedule=True,
+                    launch_agents_dir=root / "agents", fallback_reviewers=["kimi"],
+                )
+            document = plistlib.loads(Path(result["scheduler"]["path"]).read_bytes())
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", **document["EnvironmentVariables"]}, clear=True):
+                adapters = automation.harnesses()
+                self.assertEqual(adapters["claude"].review_command("task")[0], str(binaries / "claude"))
+                self.assertEqual(adapters["kimi"].review_command("task")[0], str(binaries / "backup-kimi"))
+
+    def test_claude_setup_schedules_log_learning(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             result = setup(
                 Path(directory) / "home", Path(__file__).parents[1], Path(directory), ["claude"],
                 schedule=True, dry_run=True,
             )
-            self.assertEqual(result["config"]["sources"], [])
-            self.assertIn("skipped", result["scheduler"])
+            self.assertEqual(result["config"]["sources"], ["claude"])
+            self.assertEqual(result["scheduler"]["interval_seconds"], 300)
 
     def test_doctor_and_launchd_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

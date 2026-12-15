@@ -13,7 +13,7 @@ from super_rsi.skills import SkillManager, package_hash, skill_lock
 
 # Exit instead of raising: exception cleanup must not hide crash consistency bugs.
 CRASH_WORKER = r'''
-import os, sys
+import os, shutil, sys
 from pathlib import Path
 from super_rsi.engine import LearningEngine
 from super_rsi.skills import SkillManager
@@ -37,7 +37,26 @@ elif phase == "installed":
     manager._complete_publication = lambda revision: os._exit(73)
 elif phase == "metadata":
     manager.store.update_skill = lambda *args, **kwargs: os._exit(73)
-getattr(manager, operation)(revision_id, "reviewer")
+elif phase == "restored":
+    original = Path.rename
+    def rename(path, target):
+        result = original(path, target)
+        if path.name.endswith(".cancel.stage"):
+            os._exit(73)
+        return result
+    Path.rename = rename
+elif phase == "staging":
+    original = shutil.copytree
+    def copytree(source, target, *args, **kwargs):
+        result = original(source, target, *args, **kwargs)
+        if Path(target).name.endswith(".cancel.stage"):
+            os._exit(73)
+        return result
+    shutil.copytree = copytree
+if operation == "recover":
+    manager.recover_publications()
+else:
+    getattr(manager, operation)(revision_id, "reviewer")
 '''
 
 
@@ -119,6 +138,67 @@ class PublicationRecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "unknown package state"):
             self.manager.recover_publications()
         self.assertEqual(target.read_text(), "manual change")
+        self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "publishing")
+
+    def inactive_rollback(self, *, identical: bool = False) -> tuple[dict, dict]:
+        first = self.manager.publish(self.fixture.propose()["revision_id"], "reviewer")
+        second_lesson = {**self.fixture.lesson, "lesson_id": "lesson_second", "statement": "Independent rule"}
+        self.manager.store.save_lesson(second_lesson)
+        candidate = self.manager.propose(
+            first["skill_name"], [second_lesson["lesson_id"]],
+            first["content"] if identical else fixtures.skill_content(body="Updated procedure"), first["after_hash"],
+        )
+        second = self.manager.publish(candidate["revision_id"], "reviewer")
+        intent = self.crash(second["revision_id"], "rollback", "intent" if identical else "installed")
+        self.fixture.engine.archive(self.fixture.lesson["lesson_id"])
+        return second, intent
+
+    def test_recovery_cancels_inactive_rollback_even_with_identical_bytes(self) -> None:
+        second, intent = self.inactive_rollback(identical=True)
+        self.assertEqual(intent["base_hash"], intent["after_hash"])
+        self.manager.recover_publications()
+        self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "cancelled")
+        registry = self.manager.store.registry()["skills"][second["skill_name"]]
+        self.assertEqual(registry["current_revision"], second["revision_id"])
+        self.assertEqual(registry["state"], "active")
+
+    def test_recovery_resumes_an_interrupted_rollback_cancellation(self) -> None:
+        for phase in ("staging", "gap", "restored"):
+            with self.subTest(phase=phase):
+                self.tearDown()
+                self.setUp()
+                second, intent = self.inactive_rollback()
+                self.crash(intent["revision_id"], "recover", phase)
+                self.manager.recover_publications()
+                self.manager.recover_publications()
+                self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "cancelled")
+                self.assertEqual(self.manager.store.registry()["skills"][second["skill_name"]]["current_revision"],
+                                 second["revision_id"])
+                self.assertEqual(package_hash(self.manager.skills / second["skill_name"]), second["after_hash"])
+                self.assertEqual(list(self.manager.skills.iterdir()), [self.manager.skills / second["skill_name"]])
+
+    def test_inactive_restore_after_skill_removal_leaves_no_installed_copy(self) -> None:
+        first = self.manager.publish(self.fixture.propose()["revision_id"], "reviewer")
+        removed = self.manager.rollback(first["revision_id"], "reviewer")
+        intent = self.crash(removed["revision_id"], "rollback", "installed")
+        self.fixture.engine.archive(self.fixture.lesson["lesson_id"])
+        self.crash(intent["revision_id"], "recover", "gap")
+        self.manager.recover_publications()
+        self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "cancelled")
+        self.assertEqual(self.manager.store.registry()["skills"][first["skill_name"]]["current_revision"],
+                         removed["revision_id"])
+        self.assertEqual(list(self.manager.skills.iterdir()), [])
+
+    def test_rollback_cancellation_preserves_manual_changes_during_recovery(self) -> None:
+        second, intent = self.inactive_rollback()
+        self.crash(intent["revision_id"], "recover", "gap")
+        target = self.manager.skills / second["skill_name"]
+        target.mkdir()
+        manual = target / "user.txt"
+        manual.write_text("manual edit")
+        with self.assertRaisesRegex(EvidenceError, "unknown package state"):
+            self.manager.recover_publications()
+        self.assertEqual(manual.read_text(), "manual edit")
         self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "publishing")
 
     def test_disable_crashes_recover_after_intent_move_and_metadata_gap(self) -> None:

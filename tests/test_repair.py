@@ -17,6 +17,7 @@ from super_rsi.repair import (
 from super_rsi.review import ReviewUnavailableError
 from super_rsi.schema import ValidationError
 from super_rsi.skills import SkillManager
+from super_rsi.util import utc_now
 
 REPLACEMENT = {
     "statement": "Inspect test collection only when tests are enabled",
@@ -153,7 +154,8 @@ class RepairAutomationTest(unittest.TestCase):
             {"type": "session_meta", "payload": {"id": "b", "cwd": str(self.root)}},
             {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": "verify project with disabled tests"}]}},
-            {"type": "response_item", "payload": {"type": "function_call_output", "output": "test check failed"}},
+            {"type": "response_item", "timestamp": utc_now(),
+             "payload": {"type": "function_call_output", "output": "test check failed"}},
         ]) + "\n")
         def reviewer(adapter, transcript, recalls=None, timeout=None):
             return {"task_id": "b", "session_id": "b", "lesson": None, "applications": [{

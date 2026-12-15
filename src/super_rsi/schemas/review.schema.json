@@ -103,6 +103,11 @@
           "type": "string",
           "description": "usage_id of the recalled record"
         },
+        "evidence_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "One-based transcript turn containing the outcome after recall"
+        },
         "result": {
           "enum": [
             "helped",

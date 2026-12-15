@@ -11,8 +11,11 @@ from typing import Any, Iterator
 from .util import canonical_json
 
 SCHEMA_VERSION = 1
+SESSION_TRANSCRIPTS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS transcripts_session ON transcripts(source, session_id)"
+)
 
-SCHEMA = """
+SCHEMA = f"""
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS transcripts (
     event_id TEXT PRIMARY KEY,
@@ -30,6 +33,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
     UNIQUE(source_file, start_offset)
 );
 CREATE INDEX IF NOT EXISTS transcripts_pending ON transcripts(reviewed_at, source, session_id);
+{SESSION_TRANSCRIPTS_INDEX};
 CREATE TABLE IF NOT EXISTS cursors (
     source_file TEXT PRIMARY KEY,
     offset INTEGER NOT NULL,
@@ -240,6 +244,9 @@ class Store:
     def save_transcript(self, event: dict[str, Any]) -> bool:
         payload = event["payload"]
         with self.transaction() as connection:
+            if event["source"] == "opencode":
+                # Current databases created before native OpenCode support lack this index.
+                connection.execute(SESSION_TRANSCRIPTS_INDEX)
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO transcripts(event_id, source, source_file, session_id, start_offset, "
                 "end_offset, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -266,6 +273,14 @@ class Store:
         with self.read() as connection:
             rows = connection.execute(
                 "SELECT * FROM transcripts WHERE source_file = ? ORDER BY start_offset", (source_file,),
+            ).fetchall()
+        return [self._decode(row, ("payload",)) for row in rows]
+
+    def transcripts_for_session(self, source: str, session_id: str) -> list[dict[str, Any]]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM transcripts WHERE source = ? AND session_id = ? ORDER BY rowid",
+                (source, session_id),
             ).fetchall()
         return [self._decode(row, ("payload",)) for row in rows]
 
@@ -394,6 +409,14 @@ class Store:
             rows = connection.execute("SELECT * FROM lessons ORDER BY created_at, lesson_id").fetchall()
         return [self._decode(row, ("scope", "required_capabilities")) for row in rows]
 
+    def provisional_public_copy_ids(self) -> list[str]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT lesson_id FROM lessons WHERE status = 'provisional' AND privacy_scope = 'user' "
+                "AND source_lesson_id IS NOT NULL"
+            ).fetchall()
+        return [row["lesson_id"] for row in rows]
+
     def recall_lessons(self, project: str | None, include_other_projects: bool) -> list[dict[str, Any]]:
         query = "SELECT * FROM lessons WHERE status IN ('provisional', 'stable')"
         parameters: list[Any] = []
@@ -491,6 +514,28 @@ class Store:
         with self.read() as connection:
             rows = connection.execute("SELECT * FROM revisions ORDER BY created_at, revision_id").fetchall()
         return [self._decode(row, ("lesson_ids", "files")) for row in rows]
+
+    def save_revision_base(self, revision_id: str, base_revision_id: str | None) -> None:
+        with self.transaction() as connection:
+            # Current-format databases predate this link. Add it only on publication.
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS revision_bases ("
+                "revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id), "
+                "base_revision_id TEXT REFERENCES revisions(revision_id))"
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO revision_bases VALUES (?, ?)", (revision_id, base_revision_id),
+            )
+
+    def recorded_revision_base(self, revision_id: str) -> dict | None:
+        with self.read() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revision_bases'"
+            ).fetchone():
+                return None
+            return self._decode(self._one(
+                connection, "SELECT base_revision_id FROM revision_bases WHERE revision_id = ?", (revision_id,),
+            ))
 
     def save_eval_report(self, report: dict[str, Any]) -> None:
         with self.transaction() as connection:

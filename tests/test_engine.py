@@ -6,8 +6,10 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
+from super_rsi.automation import run_auto
 from super_rsi.engine import LearningEngine, calculate_lesson_status, lesson_fingerprint
 from super_rsi.schema import EvidenceError, ValidationError
+from super_rsi.util import utc_now
 
 
 class LearningEngineTest(unittest.TestCase):
@@ -443,19 +445,22 @@ class LearningEngineTest(unittest.TestCase):
         self.assertEqual(self.history(lesson["lesson_id"])[0]["outcome_source"], "unknown")
 
     def test_public_copy_does_not_pollute_original_review_replay(self) -> None:
-        for session in ("a", "b"):
+        def save_event(session):
+            now = utc_now()
             self.engine.store.save_transcript({
                 "event_id": f"source-{session}", "source": "codex", "start_offset": 0, "end_offset": 100,
-                "created_at": "2026-01-01T00:00:00Z",
+                "created_at": now,
                 "payload": {
                     "source": "codex", "session_id": session, "cwd": "project-a",
                     "source_file": f"{session}.jsonl",
-                    "turns": [{"role": "user", "text": "task", "timestamp": ""}],
+                    "turns": [{"role": "tool_output", "text": "4 passed", "timestamp": now}],
                 },
             })
+        save_event("a")
         first = self.engine.apply_review(self.candidate_review("a"), "source-a")
         lesson = first["lesson"]
         self.engine.recall("test collection", task_id="b", session_id="b", project="project-a")
+        save_event("b")
         second = self.engine.apply_review({
             "task_id": "b", "session_id": "b", "lesson": None,
             "applications": [{
@@ -478,6 +483,50 @@ class LearningEngineTest(unittest.TestCase):
             item["review_id"].startswith(f"public:{public['lesson_id']}:")
             for item in self.engine.store.usage_for_lesson(public["lesson_id"])
         ))
+
+    def test_public_copy_keeps_inherited_evidence_after_unknown_and_repair_handles_existing_copy(self) -> None:
+        private = self.lesson()
+        self.reuse(private)
+        public = self.engine.publicize(
+            private["lesson_id"], "Verify test collection", {"when": "running automated tests"}, "human",
+        )
+        lesson_id = public["lesson_id"]
+        self.engine.recall("test collection", project="other", task_id="later", session_id="c")
+        self.engine.apply_review({
+            "task_id": "later", "session_id": "c", "lesson": None,
+            "applications": [{"lesson_id": lesson_id, "result": "unknown",
+                              "outcome_source": "unknown", "observation_summary": "outcome unclear"}],
+        }, project="other")
+        current = self.engine.store.get_lesson(lesson_id)
+        self.assertEqual(current["status"], "stable")
+        self.engine.store.save_lesson({**current, "status": "provisional"})
+        run_auto(self.engine.store.root, {}, None, dry_run=True)
+        self.assertEqual(self.engine.store.get_lesson(lesson_id)["status"], "provisional")
+        run_auto(self.engine.store.root, {}, None)
+        restored = self.engine.store.get_lesson(lesson_id)
+        self.assertEqual(restored["status"], "stable")
+        self.engine.restore_public_evidence()
+        self.assertEqual(self.engine.store.get_lesson(lesson_id), restored)
+        self.engine.archive(lesson_id)
+        self.engine.restore_public_evidence()
+        self.assertEqual(self.engine.store.get_lesson(lesson_id)["status"], "archived")
+
+    def test_rewritten_public_copy_retains_original_evidence(self) -> None:
+        private = self.lesson()
+        self.reuse(private)
+        public = self.engine.publicize(
+            private["lesson_id"], "Verify test collection", {"when": "running automated tests"}, "human",
+        )
+        rewritten = self.engine.publicize(
+            public["lesson_id"], "Verify collection in automated projects", {"when": "automated projects"}, "human",
+        )
+        self.engine.recall("collection", project="other", task_id="later", session_id="c")
+        self.engine.apply_review({
+            "task_id": "later", "session_id": "c", "lesson": None,
+            "applications": [{"lesson_id": rewritten["lesson_id"], "result": "unknown",
+                              "outcome_source": "unknown", "observation_summary": "outcome unclear"}],
+        }, project="other")
+        self.assertEqual(self.engine.store.get_lesson(rewritten["lesson_id"])["status"], "stable")
 
     @staticmethod
     def replacement(number=1):

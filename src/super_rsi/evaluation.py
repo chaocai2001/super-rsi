@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .adapters.base import WORKER_PROMPT_PREFIX
 from .engine import LearningEngine
-from .schema import EvidenceError, ValidationError
+from .schema import EvidenceError, ValidationError, compare_evaluation_cases
 from .skills import (
     SkillManager,
     copy_package,
@@ -50,7 +50,7 @@ class EvaluationRunner:
             "baseline": self._summary(results, "baseline"),
             "candidate": self._summary(results, "candidate"),
         }
-        report["comparison"] = self._comparison(report)
+        report["comparison"] = compare_evaluation_cases(results)
         manager = SkillManager(self.engine.store.root, self.engine)
         with skill_lock(manager.root), self.engine.store.transaction():
             self.engine.store.save_eval_report(report)
@@ -123,15 +123,3 @@ class EvaluationRunner:
             "unknown": outcomes.count("unknown"),
             "pass_rate": outcomes.count("passed") / len(outcomes),
         }
-
-    @staticmethod
-    def _comparison(report: dict) -> str:
-        if report["candidate"]["unknown"] == len(report["cases"]):
-            return "UNVERIFIABLE"
-        candidate = report["candidate"]["pass_rate"]
-        baseline = report["baseline"]["pass_rate"]
-        if candidate > baseline:
-            return "IMPROVED"
-        if candidate < baseline:
-            return "REGRESSION"
-        return "NO_CHANGE"

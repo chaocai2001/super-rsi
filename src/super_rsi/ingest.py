@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 import time
 
@@ -17,29 +18,44 @@ class HarnessIngest:
     ) -> list[dict]:
         synced = []
         for path in adapter.find_log_files(workspace, session_id):
-            if idle_seconds and time.time() - path.stat().st_mtime < idle_seconds:
+            modified = adapter.log_mtime(path) if hasattr(adapter, "log_mtime") else path.stat().st_mtime
+            if idle_seconds and time.time() - modified < idle_seconds:
                 continue
-            source_file = str(path)
-            offset = self.store.cursor(source_file)
-            transcript, end_offset = adapter.parse_file(path, offset)
-            if end_offset == offset:
-                continue
-            payload = transcript.as_dict() if transcript else {
-                "source": adapter.name,
-                "session_id": path.stem,
-                "cwd": "",
-                "source_file": source_file,
-                "turns": [],
-            }
-            event = {
-                "event_id": "event_" + content_hash(f"{source_file}:{offset}")[:24],
-                "event_type": "transcript.synced",
-                "created_at": utc_now(),
-                "source": adapter.name,
-                "start_offset": offset,
-                "end_offset": end_offset,
-                "payload": payload,
-            }
-            if self.store.save_transcript(event):
+            incremental = hasattr(adapter, "parse_incremental")
+            # OpenCode edits messages in place. Read its prior versions and persist
+            # the delta under one lock, including when the active storage changes.
+            with self.store.transaction() if incremental else nullcontext():
+                event = self._sync_log(adapter, path, incremental)
+            if event:
                 synced.append(event)
         return synced
+
+    def _sync_log(self, adapter, path, incremental: bool) -> dict | None:
+        source_file = adapter.log_key(path) if hasattr(adapter, "log_key") else str(path)
+        offset = self.store.cursor(source_file)
+        if incremental:
+            history = adapter.session_history(self.store, source_file, adapter.log_session_id(path))
+            transcript, end_offset = adapter.parse_incremental(path, offset, history)
+        else:
+            transcript, end_offset = adapter.parse_file(path, offset)
+        if end_offset == offset:
+            return None
+        payload = transcript.as_dict() if transcript else {
+            "source": adapter.name,
+            "session_id": adapter.log_session_id(path) if hasattr(adapter, "log_session_id") else path.stem,
+            "cwd": "",
+            "source_file": source_file,
+            "turns": [],
+        }
+        event = {
+            "event_id": "event_" + content_hash(f"{source_file}:{offset}")[:24],
+            "event_type": "transcript.synced",
+            "created_at": utc_now(),
+            "source": adapter.name,
+            "start_offset": offset,
+            "end_offset": end_offset,
+            "payload": payload,
+        }
+        if self.store.save_transcript(event) and (not incremental or payload["turns"]):
+            return event
+        return None

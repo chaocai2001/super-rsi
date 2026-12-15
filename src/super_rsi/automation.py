@@ -13,11 +13,14 @@ import time
 import tempfile
 import tomllib
 from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 
 from .adapters.base import is_worker_prompt, transcript_prompt, transcript_runs_auto
+from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
+from .adapters.opencode import OpenCodeAdapter
 from .engine import LearningEngine
 from .ingest import HarnessIngest
 from .review import review_with_failover, run_review_worker, transcript_from_event
@@ -28,7 +31,7 @@ from .store import Store
 from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, is_internal_worker, read_json, utc_now
 
 SKILL_ROOTS = DEFAULT_SKILL_ROOTS
-LEARNING_SOURCES = ("kimi", "codex")
+LEARNING_SOURCES = ("kimi", "codex", "claude", "opencode")
 
 
 def local_cli_ready(name: str) -> bool:
@@ -119,12 +122,50 @@ def install_codex_session_hook(root: Path, target: Path, dry_run: bool) -> bool:
     return True
 
 
-def install_session_hooks(root: Path, selected: list[str], dry_run: bool) -> list[dict]:
+def install_claude_session_hook(root: Path, target: Path, dry_run: bool) -> bool:
+    command = session_hook_command(root, "claude")
+    document = read_json(target) if target.is_file() else {}
+    groups = document.setdefault("hooks", {}).setdefault("SessionEnd", [])
+    if any(
+        handler.get("command") == command
+        for group in groups for handler in group.get("hooks", [])
+    ):
+        return False
+    groups.append({"hooks": [{"type": "command", "command": command, "timeout": 3}]})
+    if not dry_run:
+        atomic_write_json(target, document)
+    return True
+
+
+def install_opencode_session_hook(root: Path, target: Path, dry_run: bool, *, force: bool = False) -> bool:
+    command = [
+        str(super_rsi_executable()), "--home", str(root.resolve()),
+        "session-end", "--source", "opencode", "--data",
+    ]
+    template = Path(__file__).with_name("opencode_plugin.js").read_text(encoding="utf-8")
+    content = template.replace("__SUPER_RSI_COMMAND__", json.dumps(command, ensure_ascii=False))
+    if target.is_file() and target.read_bytes() == content.encode("utf-8"):
+        return False
+    if target.is_dir():
+        raise EvidenceError(f"plugin target is a directory: {target}")
+    if (target.exists() or target.is_symlink()) and not force:
+        raise EvidenceError(f"refusing to overwrite {target}; use --force")
+    if not dry_run:
+        atomic_write_text(target, content)
+    return True
+
+
+def install_session_hooks(root: Path, selected: list[str], dry_run: bool, *, force: bool = False) -> list[dict]:
     actions = []
+    installers = {
+        "kimi": ("config.toml", install_kimi_session_hook),
+        "codex": ("hooks.json", install_codex_session_hook),
+        "claude": ("settings.json", install_claude_session_hook),
+        "opencode": ("plugins/super-rsi.js", partial(install_opencode_session_hook, force=force)),
+    }
     for name in selected:
-        filename = "config.toml" if name == "kimi" else "hooks.json"
+        filename, install = installers[name]
         target = skill_root(name).parent / filename
-        install = install_kimi_session_hook if name == "kimi" else install_codex_session_hook
         changed = install(root, target, dry_run)
         actions.append({
             "action": "install_session_hook" if changed else "session_hook_already_installed",
@@ -159,37 +200,35 @@ def launch_session_end(root: Path, source: str, payload: dict, popen=subprocess.
 
 
 def harnesses(source: str | None = None) -> dict:
-    available = {"kimi": KimiAdapter(), "codex": CodexAdapter()}
+    available = {
+        "kimi": KimiAdapter(), "codex": CodexAdapter(),
+        "claude": ClaudeAdapter(), "opencode": OpenCodeAdapter(),
+    }
     if source:
         return {source: available[source]}
     return available
 
 
-def doctor(root: Path) -> dict:
+def doctor(root: Path, adapters: dict | None = None) -> dict:
     checks = []
-    for name, adapter in harnesses().items():
+    for name, adapter in (harnesses() if adapters is None else adapters).items():
         executable = adapter.review_command("")[0]
         cli_ready = bool(shutil.which(executable) or Path(executable).exists())
-        session_root = adapter.home / "sessions" if name == "kimi" else adapter.sessions_dir
-        skills_ready = (skill_root(name) / "super-rsi" / "SKILL.md").is_file()
+        skills_dir = adapter.home / "skills" if name in {"kimi", "claude"} else skill_root(name)
+        if name == "kimi":
+            sessions_ready = (adapter.home / "sessions").is_dir()
+        elif name == "codex":
+            sessions_ready = adapter.sessions_dir.is_dir()
+        elif name == "claude":
+            sessions_ready = adapter.projects_dir.is_dir()
+        else:
+            sessions_ready = adapter.db_path.is_file() or (adapter.storage_dir / "session").is_dir()
         checks.append({
             "harness": name,
             "cli_ready": cli_ready,
-            "sessions_ready": session_root.is_dir(),
-            "skills_installed": skills_ready,
-            "executable": executable,
-        })
-    for name in ("claude", "opencode"):
-        config_dir = skill_root(name).parent
-        sessions_ready = config_dir.exists() or (
-            name == "opencode" and (Path.home() / ".local" / "share" / "opencode").exists()
-        )
-        checks.append({
-            "harness": name,
-            "cli_ready": local_cli_ready(name),
             "sessions_ready": sessions_ready,
-            "skills_installed": (skill_root(name) / "super-rsi" / "SKILL.md").is_file(),
-            "executable": shutil.which(name) or name,
+            "skills_installed": (skills_dir / "super-rsi" / "SKILL.md").is_file(),
+            "executable": executable,
         })
     failures = Store(root).recent_failures()
     return {
@@ -330,6 +369,7 @@ def notify_actions(root: Path, actions: list[dict], runner=subprocess.run) -> di
 
 def _select_pending_reviews(
     store: Store, source: str, session_id: str | None, idle_seconds: int, max_reviews: int, adapter,
+    workspace: Path | None = None,
 ) -> tuple[list[dict], int, list[dict]]:
     now = time.time()
     idle_events = []
@@ -341,15 +381,23 @@ def _select_pending_reviews(
             continue
         if session_id and payload.get("session_id") != session_id:
             continue
+        if workspace is not None and payload.get("cwd") != str(workspace):
+            continue
         source_file = payload.get("source_file")
         key = source_file or event["event_id"]
         if key not in session_status:
-            stored = store.transcripts_for_file(source_file) if source_file else [event]
+            if source_file and hasattr(adapter, "session_history"):
+                stored = adapter.session_history(store, source_file, payload["session_id"])
+            else:
+                stored = store.transcripts_for_file(source_file) if source_file else [event]
             transcripts = [transcript_from_event(item) for item in stored]
             if any(transcript_runs_auto(transcript) for transcript in transcripts):
                 worker_status = True
-            elif source_file and Path(source_file).is_file():
-                worker_status = adapter.worker_session_status(Path(source_file))
+            elif source_file and (
+                adapter.log_exists(source_file) if hasattr(adapter, "log_exists") else Path(source_file).is_file()
+            ):
+                source_path = source_file if hasattr(adapter, "log_exists") else Path(source_file)
+                worker_status = adapter.worker_session_status(source_path)
             else:
                 prompt = next((prompt for transcript in transcripts if (prompt := transcript_prompt(transcript))), "")
                 worker_status = is_worker_prompt(prompt) if prompt else None
@@ -364,7 +412,11 @@ def _select_pending_reviews(
             continue
         if idle_seconds and source_file:
             try:
-                if now - Path(source_file).stat().st_mtime < idle_seconds:
+                modified = (
+                    adapter.log_mtime(source_file) if hasattr(adapter, "log_mtime")
+                    else Path(source_file).stat().st_mtime
+                )
+                if now - modified < idle_seconds:
                     continue
             except OSError:
                 pass
@@ -385,7 +437,7 @@ def _review_pending(
         attempts = []
         try:
             transcript = transcript_from_event(event)
-            recalls = engine.store.usage_for_session(transcript.session_id, recalled_only=True)
+            recalls = engine.recalls_for_event(event)
             review, used_reviewer, attempts = review_with_failover(
                 [primary_adapter, *fallback_adapters], transcript,
                 recalls=recalls, timeout=timeout, reviewer=reviewer, unavailable=unavailable_reviewers,
@@ -582,11 +634,12 @@ def _run_auto(
                 skill_stops["errors"].append(message)
     with lock:
         if not dry_run:
+            engine.restore_public_evidence()
             stop_invalid_skills()
         for name, adapter in adapters.items():
             synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
             pending, backoff, skipped = _select_pending_reviews(
-                engine.store, name, session_id, idle_seconds, max_reviews, adapter,
+                engine.store, name, session_id, idle_seconds, max_reviews, adapter, workspace,
             )
             primary = review_adapter or adapter
             reviews, errors = ([], []) if dry_run else _review_pending(
@@ -675,6 +728,8 @@ def setup(
             target = skill_root(name) / "super-rsi"
             if target.exists():
                 raise EvidenceError(f"refusing to overwrite {target}; use --force")
+    learning_sources = [name for name in selected if name in LEARNING_SOURCES]
+    hook_actions = install_session_hooks(root, learning_sources, dry_run=True, force=force)
     actions = []
     for name in selected:
         source = project_root / "skills" / "super-rsi"
@@ -687,8 +742,9 @@ def setup(
                 shutil.rmtree(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, target)
-    learning_sources = [name for name in selected if name in LEARNING_SOURCES]
-    actions.extend(install_session_hooks(root, learning_sources, dry_run))
+    if not dry_run:
+        hook_actions = install_session_hooks(root, learning_sources, dry_run=False, force=force)
+    actions.extend(hook_actions)
     config = {
         "sources": learning_sources,
         "skill_harnesses": selected,
@@ -704,7 +760,8 @@ def setup(
         atomic_write_json(root / "setup.json", config)
     scheduled = None
     if schedule and learning_sources:
-        scheduled = install_launchd(root, workspace, dry_run, launch_agents_dir)
+        reviewers = ([reviewer] if reviewer else learning_sources) + fallback_reviewers
+        scheduled = install_launchd(root, workspace, dry_run, launch_agents_dir, reviewers=reviewers)
     elif schedule:
         scheduled = {"loaded": False, "skipped": "no supported learning harness detected"}
     return {
@@ -721,6 +778,8 @@ def install_launchd(
     workspace: Path,
     dry_run: bool = False,
     launch_agents_dir: Path | None = None,
+    *,
+    reviewers: list[str] | None = None,
 ) -> dict:
     if sys.platform != "darwin":
         raise EvidenceError("automatic scheduling currently requires macOS launchd")
@@ -740,6 +799,14 @@ def install_launchd(
     }
     if dry_run:
         return {"path": str(destination), "interval_seconds": 300, "loaded": False, "dry_run": True}
+    reviewer_bins = {}
+    for name, adapter in harnesses().items():
+        if reviewers is None or name in reviewers:
+            binary = shutil.which(adapter.review_command("")[0])
+            if binary:
+                reviewer_bins[f"{name.upper()}_BIN"] = os.path.abspath(binary)
+    if reviewer_bins:
+        document["EnvironmentVariables"] = reviewer_bins
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("wb") as handle:
         plistlib.dump(document, handle)

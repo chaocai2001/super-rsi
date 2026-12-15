@@ -16,6 +16,25 @@ class EvidenceError(ValueError):
     pass
 
 
+def compare_evaluation_cases(cases: list[dict]) -> str:
+    """Compare only holdouts for which both workers produced a test result."""
+    comparable = 0
+    gain = 0
+    for case in cases:
+        baseline = case["baseline"]["status"]
+        candidate = case["candidate"]["status"]
+        if baseline in {"passed", "failed"} and candidate in {"passed", "failed"}:
+            comparable += 1
+            gain += (candidate == "passed") - (baseline == "passed")
+    if not comparable:
+        return "UNVERIFIABLE"
+    if gain > 0:
+        return "IMPROVED"
+    if gain < 0:
+        return "REGRESSION"
+    return "NO_CHANGE"
+
+
 def require_fields(record: dict[str, Any], fields: tuple[str, ...]) -> None:
     missing = [field for field in fields if record.get(field) in (None, "", [])]
     if missing:

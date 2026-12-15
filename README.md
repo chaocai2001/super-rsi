@@ -2,9 +2,9 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-当前版本：**0.6.1**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.1)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.7.0**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.0)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-0.6.1 修复内部学习会话反复进入经验提取的问题：排除 Super-RSI 评审、修订、学习调度及 [super-memory](https://github.com/chaocai2001/super-memory) 蒸馏会话，并在评审旧积压时重新检查。普通任务中的命令讨论和打印示例继续正常处理。从 0.6.0 升级沿用现有数据库和历史记录。
+0.7.0 为 Claude Code、OpenCode 增加完整日志学习和评审支持，并修复工作区隔离、事前证据、回滚、评测、公开规则、导出副本和 OpenCode 增量处理问题。四种 harness 均排除 Super-RSI、Super-Memory 内部会话，成功评审的日志不会重复送审。从 0.6.1 升级沿用现有数据库和历史记录。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -12,7 +12,7 @@
 
 | 名称 | 类比人类学习 | 在程序中是什么 |
 |---|---|---|
-| 日志 | 今天的经历 | Kimi/Codex 的对话、工具调用、测试结果等原始材料 |
+| 日志 | 今天的经历 | Kimi、Codex、Claude Code、OpenCode 的对话、工具调用、测试结果等原始材料 |
 | `Lesson` | “下次遇到这种情况，可以这样做” | 带适用边界的规则：`statement`、`scope.when/not_when`、项目、能力要求和可信状态 |
 | `UsageRecord` | 每次练习与反馈的记录 | 关联 Lesson 和 session/task，保存召回时间、结果、来源与摘要 |
 | Skill | 练熟后整理的操作指南 | `SKILL.md` 及可选脚本、参考资料；保留来源 Lesson 和发布版本，可导出给不同 harness |
@@ -21,7 +21,7 @@
 
 ```mermaid
 flowchart TD
-    H["Harness 日志<br/>Kimi / Codex 的任务经历"]
+    H["Harness 日志<br/>Kimi / Codex / Claude Code / OpenCode 的任务经历"]
     R["LLM 复盘<br/>提炼规则和适用边界"]
     P["Lesson：provisional<br/>待验证的经验"]
     V["后续独立任务中召回、实践<br/>追加 UsageRecord，保留每次反馈"]
@@ -64,7 +64,7 @@ flowchart TD
 
 ### 日志：经历如何进入学习流程
 
-日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，退避后重试。
+日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子、OpenCode `session.idle` 插件和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，退避后重试。
 
 内部评审、修订会话使用 `super-rsi review` 前缀；创建专门用于学习调度的会话时，其第一条任务消息应以 `super-rsi learning` 加空白开头。收集会去除开头的上下文包装并保留同一消息中后接的任务正文，尚未写出完整任务消息的日志暂缓处理；旧积压在评审前也会复查，内部片段标记为已处理并在 `skipped` 中报告，不生成 Lesson 或 UsageRecord。原始日志存在时以完整会话的首条任务消息为准；日志缺失时按偏移顺序查找数据库已保存的首条任务，避免误判后续增量片段。
 
@@ -72,7 +72,7 @@ flowchart TD
 
 评审和修订子进程继承 `SUPER_RSI_WORKER=1`，其 SessionEnd 钩子及嵌套 `auto` 调用直接退出，避免递归启动学习。Codex 继续使用 `--ephemeral`。这些保护不需要会话黑名单或数据库结构变更。
 
-Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
+Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 和 OpenCode 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
 
 ### Lesson：经验如何获得、失去信任
 
@@ -98,7 +98,7 @@ stateDiagram-v2
 stable 必须同时满足：
 
 1. 至少两个不同 session 的 `tool/test/user` 来源记录支持规则，结果为 `observed` 或 `helped`。
-2. 至少一次真实的任务前召回得到外部 `helped`，时间满足 `Lesson.created_at ≤ recalled_at ≤ reviewed_at`。
+2. 至少一次真实召回得到外部 `helped`。日志评审用带时区的结果时间核验 `规则创建 ≤ 召回 ≤ 结果 ≤ 日志收集`。同一日志有多次结果时，评审可以用 `evidence_turn` 指明支持结论的消息。公开副本继承的证据沿用来源规则的创建时间。
 3. 没有未解决的外部 `harmed` 反例。
 
 同一 session 的多个日志片段只算一次支持；私有规则在其他项目中的 `observed` 不参与稳定化。模型自评与未知结果可以记录，但不能支撑 stable；LLM 对摘要和因果关系的判断仍可能出错，字段校验不等于独立验证其真实性。
@@ -134,19 +134,19 @@ Skill 走“stable Lesson → `draft` 候选 → 必要的 `evaluate` 评测 →
 ./install.sh
 ```
 
-安装程序会创建 `.venv`、检测本地 harness、安装 Super-RSI 元 Skill，并为支持日志学习的 Kimi/Codex 安装 SessionEnd 钩子和 macOS launchd 任务。
+安装程序会创建 `.venv`、检测本地 harness、安装 Super-RSI 元 Skill，为 Kimi、Codex、Claude Code 安装 SessionEnd 钩子，为 OpenCode 安装 `session.idle` 插件，并配置 macOS launchd 任务。
 
-交给 Agent 安装时，请让它遵循 [QUICKSTART.md 的 Agent 安装流程](QUICKSTART.md#agent-安装流程)：检查本地 CLI 与当前生效的模型/服务配置，用合成日志验证 Kimi、Codex 的评审能力，再自动生成带 `--reviewer` 和 `--fallback-reviewer` 的安装命令。主工具优先沿用用户指定或已有设置；首次安装从探测通过的候选中选择，优先当前 Agent 所属的受支持工具，否则按 Codex、Kimi 排序，其余通过的工具作为备用。仅有一个通过时不配置备用，没有通过时先安装 CLI 和 Skill。
+交给 Agent 安装时，请让它遵循 [QUICKSTART.md 的 Agent 安装流程](QUICKSTART.md#agent-安装流程)：检查本地 CLI 与当前生效的模型/服务配置，用合成日志验证 Kimi、Codex、Claude Code、OpenCode 的评审能力，再自动生成带 `--reviewer` 和 `--fallback-reviewer` 的安装命令。主工具优先沿用用户指定或已有设置；首次安装从探测通过的候选中选择，优先当前 Agent 所属的受支持工具，否则按 Codex、Kimi、Claude、OpenCode 排序，其余通过的工具作为备用。仅有一个通过时不配置备用，没有通过时先安装 CLI 和 Skill。
 
-Agent 只提取非敏感配置元信息，认证由各 CLI 自行读取；探测不使用真实任务日志、不写生产学习数据。Skill 安装目标和评审候选分别判断，Claude、OpenCode 当前可以安装 Skill，尚不能加入评审列表。直接运行 `./install.sh` 仍沿用已有设置或各来源原有评审方式；根据探测结果生成参数由安装 Agent 完成。
+Agent 只提取非敏感配置元信息，认证由各 CLI 自行读取；探测不使用真实任务日志、不写生产学习数据。四种 harness 均可安装 Skill、读取日志和加入评审列表。直接运行 `./install.sh` 仍沿用已有设置或各来源原有评审方式；根据探测结果生成参数由安装 Agent 完成。
 
-让 Codex 统一评审 Kimi 和 Codex 的任务日志，可以在安装或更新时指定：
+让 Codex 统一评审四种 harness 的任务日志，可以在安装或更新时指定：
 
 ```bash
 ./install.sh --force --reviewer codex
 ```
 
-`--reviewer` 可选 `kimi` 或 `codex`，设置保存在 `~/.super-rsi/setup.json`，供定时学习和 SessionEnd 处理使用。重新安装时省略该参数会保留已有选择；没有保存的选择时，继续由各日志来源使用原有评审方式。
+`--reviewer` 可选 `kimi`、`codex`、`claude` 或 `opencode`，设置保存在 `~/.super-rsi/setup.json`，供定时学习和会话结束处理使用。重新安装时省略该参数会保留已有选择；没有保存的选择时，继续由各日志来源使用原有评审方式。
 
 也可以配置备用评审者，例如优先 Codex、不可用时尝试 Kimi：
 
@@ -168,7 +168,7 @@ Agent 只提取非敏感配置元信息，认证由各 CLI 自行读取；探测
 ./install.sh --dry-run
 ```
 
-Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会绕过这项安全检查。非 macOS 环境可由 agent 使用 systemd user timer 或用户 cron。
+Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会绕过这项安全检查。OpenCode 钩子安装为全局 `plugins/super-rsi.js`，不修改其他插件。非 macOS 环境可由 agent 使用 systemd user timer 或用户 cron。
 
 ## 日常使用
 
@@ -216,7 +216,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 .venv/bin/super-rsi doctor
 ```
 
-定时任务每 5 分钟检查一次，默认只评审已静默 10 分钟的会话。SessionEnd 钩子会立即后台处理刚结束的会话。重复同步和评审由 SQLite 唯一约束保证幂等，失败评审退避 1 小时。
+定时任务每 5 分钟检查一次，默认只评审已静默 10 分钟的会话。SessionEnd 钩子会立即后台处理刚结束的会话，OpenCode 插件在会话空闲时触发同一入口。重复同步和评审由 SQLite 唯一约束保证幂等，失败评审退避 1 小时。
 
 自动安装默认启用 macOS 系统通知：评审失败、stable Lesson 可生成候选或候选等待评测/批准时主动提醒。相同事项不会重复通知，事项消失后再出现会重新提醒；通知失败不会中断学习。首次使用时需允许系统通知权限。可通过 `./install.sh --no-notify` 关闭。
 
@@ -313,7 +313,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
   --source kimi --data @held-out-cases.json --allow-execution
 ```
 
-评测在隔离临时目录中比较 baseline/candidate，候选侧使用包含脚本、引用和资源的完整包快照，并自动把报告关联到候选。报告记录 `candidate_hash`，关联和发布时核对包哈希；候选修改后需要重新创建并评测。评测报告必须绑定实际候选包的哈希。只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+评测在临时目录中运行 baseline 和包含脚本、引用、资源的完整候选包，并自动把报告关联到候选。只有两侧都有明确测试结果的配对用例才参与比较。没有可比用例时，结果为 `UNVERIFIABLE`。发布时核对 `candidate_hash` 并按用例重新计算结果，只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
 
 发布和回滚会先保存并同步快照，再提交操作意图，最后替换文件并提交元数据。真实写操作会在文件锁内恢复未完成的操作；遇到未知的人工修改时拒绝覆盖。
 
@@ -328,7 +328,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 ## 数据格式
 
-0.6.1 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+0.7.0 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
 未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 

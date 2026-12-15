@@ -81,6 +81,62 @@ class SkillManagerTest(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "later changes"):
             self.manager.rollback(published["revision_id"], "reviewer")
 
+    def publish_with_new_lesson(self, base_hash: str, body: str = "Updated procedure") -> dict:
+        lesson = {**self.lesson, "lesson_id": "second-lesson", "statement": "Check the configured tests"}
+        self.engine.store.create_lesson(lesson)
+        candidate = self.manager.propose(
+            "testing-verification", [lesson["lesson_id"]], skill_content(body=body), base_hash,
+        )
+        return self.manager.publish(candidate["revision_id"], "reviewer")
+
+    def test_rollback_cannot_restore_an_archived_rule(self) -> None:
+        first = self.manager.publish(self.propose()["revision_id"], "reviewer")
+        second = self.publish_with_new_lesson(first["after_hash"])
+        self.engine.archive(self.lesson["lesson_id"])
+        with self.assertRaisesRegex(EvidenceError, "inactive lessons"):
+            self.manager.rollback(second["revision_id"], "reviewer")
+        self.assertEqual(package_hash(self.manager.skills / "testing-verification"), second["after_hash"])
+
+    def test_legacy_rollback_and_export_use_the_restored_rules(self) -> None:
+        first = self.manager.publish(self.propose()["revision_id"], "reviewer")
+        second = self.publish_with_new_lesson(first["after_hash"])
+        with self.engine.store.transaction() as connection:
+            connection.execute("DROP TABLE revision_bases")
+        restored = self.manager.rollback(second["revision_id"], "reviewer")
+        self.assertEqual(restored["lesson_ids"], first["lesson_ids"])
+        # Installed rollbacks created by earlier versions recorded the removed rule here.
+        self.engine.store.save_revision({**restored, "lesson_ids": second["lesson_ids"]})
+        exported = self.manager.export("testing-verification", "codex", self.root / "native")
+        self.engine.archive(self.lesson["lesson_id"])
+        self.assertEqual(len(self.manager.disable_invalid_skills()["changed"]), 2)
+        self.assertFalse(Path(exported["destination"]).exists())
+
+    def test_all_export_destinations_remain_managed_including_legacy_key(self) -> None:
+        name = "testing-verification"
+        self.manager.publish(self.propose()["revision_id"], "reviewer")
+        first = self.manager.export(name, "codex", self.root / "one")
+        with self.engine.store.transaction() as connection:
+            connection.execute("UPDATE exports SET export_key = ?", ("codex:" + name,))
+        second = self.manager.export(name, "codex", self.root / "two")
+        self.manager.export(name, "codex", self.root / "one")
+        self.assertEqual(len(self.engine.store.exports()), 2)
+        self.engine.archive(self.lesson["lesson_id"])
+        self.assertEqual(len(self.manager.disable_invalid_skills()["changed"]), 3)
+        self.assertFalse(Path(first["destination"]).exists())
+        self.assertFalse(Path(second["destination"]).exists())
+
+    def test_only_latest_legacy_export_owns_a_shared_destination(self) -> None:
+        name = "testing-verification"
+        first = self.manager.publish(self.propose()["revision_id"], "reviewer")
+        stale = self.manager.export(name, "codex", self.root / "shared")
+        second = self.publish_with_new_lesson(first["after_hash"], "Run tests and inspect collection.")
+        self.assertEqual(first["after_hash"], second["after_hash"])
+        current = self.manager.export(name, "claude", self.root / "shared")
+        self.engine.store.save_export("codex:" + name, stale)
+        self.engine.archive(self.lesson["lesson_id"])
+        self.assertEqual(self.manager.disable_invalid_skills(), {"changed": [], "attention": []})
+        self.assertTrue(Path(current["destination"]).is_dir())
+
     def test_lock_base_hash_and_supporting_path_guards(self) -> None:
         with self.assertRaises(ValidationError):
             self.manager.propose(
@@ -106,11 +162,26 @@ class SkillManagerTest(unittest.TestCase):
         report_id = "eval_report_test"
         self.manager.store.save_eval_report({
             "eval_report_id": report_id, "revision_id": revision["revision_id"], "comparison": "IMPROVED",
+            "cases": [{"baseline": {"status": "failed"}, "candidate": {"status": "passed"}}],
             "created_at": "2026-01-01T00:00:00Z", "candidate_hash": revision["candidate_hash"],
         })
         self.manager.attach_evaluation(revision["revision_id"], report_id)
         published = self.manager.publish(revision["revision_id"], "reviewer")
         self.assertEqual(published["status"], "published")
+
+    def test_saved_no_change_report_with_no_comparable_cases_cannot_publish(self) -> None:
+        revision = self.manager.propose(
+            "testing-verification", [self.lesson["lesson_id"]], skill_content(), "", {"scripts/check.py": "pass"},
+        )
+        report_id = "legacy-evaluation"
+        self.engine.store.save_eval_report({
+            "eval_report_id": report_id, "revision_id": revision["revision_id"], "comparison": "NO_CHANGE",
+            "cases": [{"baseline": {"status": "unknown"}, "candidate": {"status": "failed"}}],
+            "created_at": revision["created_at"], "candidate_hash": revision["candidate_hash"],
+        })
+        self.manager.attach_evaluation(revision["revision_id"], report_id)
+        with self.assertRaisesRegex(EvidenceError, "UNVERIFIABLE"):
+            self.manager.publish(revision["revision_id"], "reviewer")
 
     def test_draft_creates_candidate_and_approve_publishes(self) -> None:
         candidate = self.manager.draft(self.lesson["lesson_id"], "testing-verification")

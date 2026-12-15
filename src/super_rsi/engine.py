@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -60,7 +61,9 @@ def has_no_effect_streak(usages: list[dict[str, Any]]) -> bool:
     return not any(usage["result"] == "helped" and usage["session_id"] in sessions for usage in evaluated)
 
 
-def calculate_lesson_status(lesson: dict[str, Any], usages: list[dict[str, Any]]) -> str:
+def calculate_lesson_status(
+    lesson: dict[str, Any], usages: list[dict[str, Any]], *, source_created_at: str | None = None,
+) -> str:
     """Derive trust from support; stop recall on external harm or repeated no-effect."""
     if lesson["status"] in {"archived", "quarantined"}:
         return lesson["status"]
@@ -80,16 +83,60 @@ def calculate_lesson_status(lesson: dict[str, Any], usages: list[dict[str, Any]]
         if usage["result"] in {"observed", "helped"}:
             supporting_sessions.add(usage["session_id"])
         recalled_at = usage.get("recalled_at")
+        created_at = lesson["created_at"]
+        if source_created_at and (usage.get("review_id") or "").startswith(f"public:{lesson['lesson_id']}:"):
+            created_at = source_created_at
         if (
             usage["result"] == "helped"
             and recalled_at is not None
             and usage.get("reviewed_at") is not None
-            and lesson["created_at"] <= recalled_at <= usage["reviewed_at"]
+            and created_at <= recalled_at <= usage["reviewed_at"]
         ):
             prospective_help = True
     if has_no_effect_streak(usages):
         return "archived"
     return "stable" if len(supporting_sessions) >= 2 and prospective_help else "provisional"
+
+
+def _instant(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return instant if instant.tzinfo is not None else None
+
+
+def _prospective_recalls(recalls: list[dict], event: dict, application: dict | None = None) -> list[dict]:
+    """Match the time of the evidence in this log, even if review happens much later."""
+    collected = _instant(event.get("created_at"))
+    if collected is None:
+        return []
+    turns = event["payload"].get("turns", [])
+    if application is not None:
+        if "evidence_turn" in application:
+            index = application["evidence_turn"]
+            if type(index) is not int or not 1 <= index <= len(turns):
+                raise EvidenceError("evidence_turn must identify a turn in the transcript")
+            turns = [turns[index - 1]]
+        role = {
+            "tool": "tool_output", "test": "tool_output",
+            "user": "user", "self_assessment": "assistant",
+        }.get(application["outcome_source"])
+        if role:
+            turns = [turn for turn in turns if turn["role"] == role]
+    times = [_instant(turn.get("timestamp")) for turn in turns]
+    valid = [stamp for stamp in times if stamp is not None and stamp <= collected]
+    if not valid or (application is not None and len(valid) != len(turns)):
+        return []
+    # Prompt: any later turn can be cited. Application without a citation: every
+    # possible source turn must follow recall so an earlier outcome cannot count.
+    cutoff = max(valid) if application is None else min(valid)
+    return [
+        recall for recall in recalls
+        if (stamp := _instant(recall["recalled_at"])) is not None and stamp <= cutoff
+    ]
 
 
 class LearningEngine:
@@ -174,6 +221,10 @@ class LearningEngine:
             self._commit_review(context, candidate, applications)
         return self._review_result(context["review_id"])
 
+    def recalls_for_event(self, event: dict) -> list[dict]:
+        recalls = self.store.usage_for_session(event["payload"]["session_id"], recalled_only=True)
+        return _prospective_recalls(recalls, event)
+
     def _prepare_review(
         self, review: dict[str, Any], review_event_id: str | None, harness: str, project: str,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
@@ -181,8 +232,9 @@ class LearningEngine:
         require_fields(review, ("task_id", "session_id"))
         if not all(isinstance(review[field], str) for field in ("task_id", "session_id")):
             raise ValidationError("task_id and session_id must be strings")
-        if review_event_id:
-            payload = self.store.get_transcript(review_event_id)["payload"]
+        event = self.store.get_transcript(review_event_id) if review_event_id else None
+        if event is not None:
+            payload = event["payload"]
             if payload.get("session_id") and review["session_id"] != payload["session_id"]:
                 raise EvidenceError("worker session_id does not match the transcript")
             harness = payload.get("source", harness)
@@ -212,7 +264,8 @@ class LearningEngine:
             require_enum(application.get("result"), APPLICATION_RESULTS, "result")
             lesson = self.store.get_lesson(application["lesson_id"])
             validate_usage_outcome(application)
-            recall = self._matching_recall(recalls, application, context)
+            eligible = _prospective_recalls(recalls, event, application) if event is not None else recalls
+            recall = self._matching_recall(eligible, application, context)
             self._validate_disabled_recall(lesson, recall)
             if recall["usage_id"] in applied_recalls:
                 raise ValidationError("each recalled usage may have only one result per review")
@@ -320,11 +373,28 @@ class LearningEngine:
             "already_applied": already_applied,
         }
 
+    def _evidence_status(self, lesson: dict) -> str:
+        source = lesson
+        while source["privacy_scope"] == "user" and source.get("source_lesson_id"):
+            source = self.store.get_lesson(source["source_lesson_id"])
+        source_created_at = source["created_at"] if source is not lesson else None
+        return calculate_lesson_status(
+            lesson, self.store.usage_for_lesson(lesson["lesson_id"]), source_created_at=source_created_at,
+        )
+
+    def restore_public_evidence(self) -> None:
+        """Repair copies demoted when earlier versions ignored their inherited recall evidence."""
+        for lesson_id in self.store.provisional_public_copy_ids():
+            with self.store.transaction():
+                lesson = self.store.get_lesson(lesson_id)
+                if lesson["status"] == "provisional" and self._evidence_status(lesson) == "stable":
+                    self.store.save_lesson({**lesson, "status": "stable", "updated_at": utc_now()})
+
     def _refresh_status(self, lesson_id: str) -> None:
         lesson = self.store.get_lesson(lesson_id)
         if lesson["status"] in {"archived", "quarantined"}:
             return
-        status = calculate_lesson_status(lesson, self.store.usage_for_lesson(lesson_id))
+        status = self._evidence_status(lesson)
         if status == "quarantined" and self.repair_generation(lesson_id) >= 3:
             status = "archived"
             lesson["repair_error"] = "Automatic revision limit reached after three generations"
@@ -484,7 +554,7 @@ class LearningEngine:
             raise EvidenceError("only stable lessons can be publicized")
         if not approved_by.strip():
             raise EvidenceError("public promotion requires an explicit approver")
-        source_project = "" if source.get("project") == "default" else source.get("project", "")
+        source_project = "" if source.get("project") == "default" else source.get("project") or ""
         assert_public_text(statement, source_project)
         assert_public_text(canonical_json(scope), source_project)
         public_id = lesson_fingerprint(statement, scope)

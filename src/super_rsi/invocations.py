@@ -329,10 +329,12 @@ def _argv_runs_auto(argv: list[str], depth: int = 0) -> bool:
         return False
     while argv:
         argument = argv.pop(0)
-        if argument in {"--home", "--kimi-home", "--codex-sessions"}:
+        if argument in {"--home", "--kimi-home", "--codex-sessions", "--claude-home", "--opencode-data"}:
             if argv:
                 argv.pop(0)
-        elif any(argument.startswith(option + "=") for option in ("--home", "--kimi-home", "--codex-sessions")):
+        elif any(argument.startswith(option + "=") for option in (
+            "--home", "--kimi-home", "--codex-sessions", "--claude-home", "--opencode-data",
+        )):
             continue
         else:
             return argument == "auto"

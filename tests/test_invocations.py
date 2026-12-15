@@ -12,6 +12,7 @@ class LearningInvocationTest(unittest.TestCase):
             "super-rsi auto", "/workspace/.venv/bin/super-rsi auto --json",
             "super-rsi --home '/tmp/learning state' auto", "super-rsi --home=/tmp/state auto",
             "super-rsi --codex-sessions /tmp/sessions --kimi-home /tmp/kimi auto",
+            "super-rsi --claude-home /tmp/claude --opencode-data=/tmp/opencode auto",
             "RSI_TEST=value super-rsi auto", "env RSI_TEST=value super-rsi auto",
             "env -u OLD_VAR super-rsi auto", "command super-rsi auto", "command -- super-rsi auto",
             "cd /workspace && .venv/bin/super-rsi auto", "echo ready; super-rsi auto",

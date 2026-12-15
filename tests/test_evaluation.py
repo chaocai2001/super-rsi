@@ -7,7 +7,7 @@ from pathlib import Path
 
 from super_rsi.engine import LearningEngine
 from super_rsi.evaluation import EvaluationRunner
-from super_rsi.schema import EvidenceError, ValidationError
+from super_rsi.schema import EvidenceError, ValidationError, compare_evaluation_cases
 from super_rsi.skills import package_hash
 
 
@@ -135,6 +135,31 @@ class EvaluationRunnerTest(unittest.TestCase):
             self.assertEqual(report["candidate"]["passed"], 1)
             self.assertEqual(original, {path.relative_to(candidate): path.read_bytes() for path in candidate.rglob("*") if path.is_file()})
             self.assertEqual([path.name for path in Path(case["workspace"]).iterdir()], ["fixture.txt"])
+
+    def test_failed_worker_and_failed_candidate_check_are_unverifiable(self) -> None:
+        class BaselineUnavailable:
+            def review_command(self, prompt):
+                code = 0 if "Candidate package directory:" in prompt else 1
+                return [sys.executable, "-c", f"raise SystemExit({code})"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = LearningEngine(root / "store")
+            revision = self.package_revision(engine)
+            case = self.package_case(root)
+            report = EvaluationRunner(engine, BaselineUnavailable(), allow_execution=True).run(
+                revision["revision_id"], [case],
+            )
+            self.assertEqual(report["baseline"]["unknown"], 1)
+            self.assertEqual(report["candidate"]["failed"], 1)
+            self.assertEqual(report["comparison"], "UNVERIFIABLE")
+
+    def test_only_paired_results_contribute_to_comparison(self) -> None:
+        cases = [
+            {"baseline": {"status": "passed"}, "candidate": {"status": "unknown"}},
+            {"baseline": {"status": "failed"}, "candidate": {"status": "passed"}},
+        ]
+        self.assertEqual(compare_evaluation_cases(cases), "IMPROVED")
 
     def test_changed_candidate_cannot_start_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

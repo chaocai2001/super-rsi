@@ -14,7 +14,7 @@ Recall relevant procedural lessons:
 ```bash
 super-rsi recall --query "<Chinese task keywords>" --query "<English paraphrase>" \
   --capability test --project <actual-project-id-or-path> \
-  --task-id <stable-task-id> --session-id <real-session-id> --harness <kimi|codex>
+  --task-id <stable-task-id> --session-id <real-session-id> --harness <kimi|codex|claude|opencode>
 ```
 
 Provide 2–3 Chinese/English or synonymous query variants in one call using repeated `--query`. Single-query calls remain valid. Matching is offline keyword search with English word/stem and Chinese bigram/low-weight unigram matching; it does not translate queries automatically. Use the actual project identifier or path used in session logs, the real task/session/harness context, and only currently available capabilities. Replace the example `test` capability as appropriate; repeat `--capability` for multiple available capabilities or omit it when none are available.
@@ -33,7 +33,7 @@ Run `super-rsi auto` when the user asks to learn or digest sessions. It incremen
 
 When creating a dedicated learning-only chat, start its first actual task message with `super-rsi learning` followed by whitespace and the task description. This reserved prefix excludes that chat from learning, alongside the `super-rsi review` prefix used by internal review and repair workers. Actual shell-tool invocations of `super-rsi auto` also exclude the entire chat, including earlier pending segments, even without the prefix. Merely discussing or printing the command does not exclude a chat. Keep the reserved prefix for dynamic calls that cannot be identified statically. Internal workers inherit `SUPER_RSI_WORKER=1`; their SessionEnd hooks and nested `auto` calls exit without starting more learning. Do not set this variable for an ordinary task.
 
-[Super-Memory](https://github.com/chaocai2001/super-memory) digest workers are also excluded, including the `super-memory digest` prefix, its historical Chinese worker prompt, and Codex descendants whose parent relationships are available in the logs. Ordinary discussion or quotation of these prompts remains eligible. Log collection and pending review apply the same exclusion rules; existing learned history is retained.
+[Super-Memory](https://github.com/chaocai2001/super-memory) digest workers are also excluded, including the `super-memory digest` prefix, its historical Chinese worker prompt, and Codex/OpenCode descendants whose parent relationships are available in the logs. Ordinary discussion or quotation of these prompts remains eligible. Log collection and pending review apply the same exclusion rules; existing learned history is retained.
 
 Run `super-rsi next` to see whether anything needs attention.
 

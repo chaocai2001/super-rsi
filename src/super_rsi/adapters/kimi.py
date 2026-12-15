@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .base import (
@@ -149,7 +149,7 @@ class KimiAdapter:
             return ""
         if isinstance(value, str):
             return value
-        return datetime.fromtimestamp(value / 1000).isoformat(timespec="seconds")
+        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat(timespec="milliseconds")
 
     def _append_message(self, transcript: Transcript, message: dict, origin: dict, timestamp: str) -> None:
         role = message.get("role", "")

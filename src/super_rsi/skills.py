@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .engine import LearningEngine
-from .schema import EvidenceError, ValidationError, validate_revision
+from .schema import EvidenceError, ValidationError, compare_evaluation_cases, validate_revision
 from .util import canonical_json, content_hash, new_id, utc_now
 
 SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -27,7 +27,11 @@ def skill_root(harness: str) -> Path | None:
     """Resolve installation, checks, and export paths consistently."""
     environment = {"kimi": "KIMI_CODE_HOME", "claude": "CLAUDE_CONFIG_DIR"}
     configured = os.environ.get(environment.get(harness, ""))
-    return Path(configured) / "skills" if configured else DEFAULT_SKILL_ROOTS.get(harness)
+    if configured:
+        return Path(configured) / "skills"
+    if harness == "opencode" and os.environ.get("XDG_CONFIG_HOME"):
+        return Path(os.environ["XDG_CONFIG_HOME"]) / "opencode" / "skills"
+    return DEFAULT_SKILL_ROOTS.get(harness)
 
 
 @contextmanager
@@ -209,16 +213,53 @@ class SkillManager:
             target = self.skills / revision["skill_name"]
             actual = package_hash(target)
             backup = self._publication_backup(revision)
-            if actual == revision["after_hash"]:
-                self._complete_publication(revision)
-            elif actual == revision["base_hash"]:
-                self._cancel_publication(revision)
-            elif actual is None and backup.is_dir() and package_hash(backup) == revision["base_hash"]:
-                backup.rename(target)
-                self._cancel_publication(revision)
-            else:
-                raise EvidenceError(f"unknown package state for {revision['skill_name']}; recovery refused")
+            with self.store.transaction():
+                if revision.get("revision_type") == "rollback":
+                    cancel_backup = backup.with_name(backup.name + ".cancel")
+                    resuming_cancel = cancel_backup.exists()
+                    if resuming_cancel or actual == revision["after_hash"]:
+                        original = self.store.get_revision(revision["rollback_of"])
+                        if resuming_cancel or self._inactive_lesson_ids(self._base_revision_id(original)):
+                            self._restore_cancelled_rollback(revision, target, cancel_backup)
+                            continue
+                if actual == revision["after_hash"]:
+                    self._complete_publication(revision)
+                elif actual == revision["base_hash"]:
+                    self._cancel_publication(revision)
+                elif actual is None and backup.is_dir() and package_hash(backup) == revision["base_hash"]:
+                    backup.rename(target)
+                    self._cancel_publication(revision)
+                else:
+                    raise EvidenceError(f"unknown package state for {revision['skill_name']}; recovery refused")
             self._cleanup_publication(revision)
+
+    def _restore_cancelled_rollback(self, revision: dict, target: Path, backup: Path) -> None:
+        before = self.blobs / revision["revision_id"] / "before"
+        if not before.is_dir():
+            raise EvidenceError("rollback snapshot is missing; recovery refused")
+        base = revision["base_hash"]
+        rejected = revision["after_hash"]
+        if (package_hash(before) if any(before.iterdir()) else None) != base:
+            raise EvidenceError("rollback snapshot has unknown changes; recovery refused")
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise EvidenceError("unknown package state during rollback recovery")
+        actual = package_hash(target)
+        staged = backup.with_name(backup.name + ".stage")
+        if actual != base:
+            if actual is None and backup.is_dir() and package_hash(backup) == rejected and package_hash(staged) == base:
+                # replace_package persisted the restored package before moving the rejected one.
+                staged.rename(target)
+                sync_directory(target.parent)
+            elif actual == rejected and not backup.exists():
+                if staged.exists():
+                    # The previous process stopped while staging; the active directory is intact.
+                    shutil.rmtree(staged)
+                replace_package(before, target, remove_if_empty=base is None, backup=backup, durable=True)
+            else:
+                raise EvidenceError("unknown package state during rollback recovery")
+        if backup.is_dir() and package_hash(backup) == rejected:
+            shutil.rmtree(backup)
+        self._cancel_publication(revision)
 
     def _cancel_publication(self, revision: dict) -> None:
         self._cleanup_publication(revision)
@@ -252,11 +293,20 @@ class SkillManager:
     def _record_publication_intent(self, revision: dict) -> None:
         # Commit before touching the active package: SQLite cannot roll back files.
         with self.store.transaction():
-            if revision.get("revision_type") != "rollback":
+            if revision.get("revision_type") == "rollback":
+                original = self.store.get_revision(revision["rollback_of"])
+                self._require_active_lessons(revision["skill_name"], self._base_revision_id(original))
+            else:
                 validated = self._validate_publication(revision["revision_id"], revision["approved_by"])
                 if validated["base_hash"] != revision["base_hash"] or validated["after_hash"] != revision["after_hash"]:
                     raise EvidenceError("publication changed while preparing snapshots")
             self.store.save_revision(revision)
+
+            # Identical bytes can belong to different lessons in successive releases.
+            previous = self.store.registry()["skills"].get(revision["skill_name"], {})
+            self.store.save_revision_base(
+                revision["revision_id"], previous.get("current_revision") if revision["base_hash"] else None,
+            )
 
     def _install_publication(self, revision: dict) -> None:
         if package_hash(self.skills / revision["skill_name"]) != revision["base_hash"]:
@@ -436,8 +486,9 @@ class SkillManager:
         if evaluation_id:
             report = self.store.get_eval_report(evaluation_id)
             self._validate_evaluation(revision, report, current_hash)
-            if report["comparison"] not in {"IMPROVED", "NO_CHANGE"}:
-                raise EvidenceError(f"evaluation does not allow publication: {report['comparison']}")
+            comparison = compare_evaluation_cases(report.get("cases", []))
+            if comparison not in {"IMPROVED", "NO_CHANGE"}:
+                raise EvidenceError(f"evaluation does not allow publication: {comparison}")
         if package_hash(self.skills / revision["skill_name"]) != revision["base_hash"]:
             raise EvidenceError("skill changed after the candidate was created")
         revision.update({
@@ -456,6 +507,33 @@ class SkillManager:
             self._install_publication(revision)
             return self._complete_publication(revision)
 
+    def _base_revision_id(self, revision: dict) -> str | None:
+        if revision["base_hash"] is None:
+            return None
+        recorded = self.store.recorded_revision_base(revision["revision_id"])
+        if recorded is not None:
+            return recorded["base_revision_id"]
+        # Older snapshots contain only bytes. Recover the preceding publication in order.
+        previous = max((
+            item for item in self.store.list_revisions()
+            if item["skill_name"] == revision["skill_name"]
+            and item["status"] in {"published", "rolled_back"}
+            and item["published_at"] < revision["published_at"]
+        ), key=lambda item: item["published_at"], default=None)
+        if previous and previous["after_hash"] != revision["base_hash"]:
+            raise EvidenceError("cannot identify the revision supplying the rollback snapshot")
+        return previous["revision_id"] if previous else None
+
+    def _effective_lesson_ids(self, revision_id: str | None) -> list[str]:
+        # Older rollback records cited the removed release. Follow their actual snapshots.
+        while revision_id:
+            revision = self.store.get_revision(revision_id)
+            if revision.get("revision_type") != "rollback":
+                return revision["lesson_ids"]
+            original = self.store.get_revision(revision["rollback_of"])
+            revision_id = self._base_revision_id(original)
+        return []
+
     def rollback(self, revision_id: str, approved_by: str) -> dict:
         with skill_lock(self.root):
             self._reconcile_publications()
@@ -465,8 +543,9 @@ class SkillManager:
                 original = self.store.get_revision(revision_id)
                 if original["status"] != "published":
                     raise EvidenceError("only a published revision can be rolled back")
+                current = self.store.registry()["skills"][original["skill_name"]]
                 target = self.skills / original["skill_name"]
-                if package_hash(target) != original["after_hash"]:
+                if current["current_revision"] != revision_id or package_hash(target) != original["after_hash"]:
                     raise EvidenceError("skill has later changes; refusing to roll them back")
             before = self.blobs / revision_id / "before"
             if not before.is_dir():
@@ -474,9 +553,11 @@ class SkillManager:
             restored_hash = package_hash(before) if any(before.iterdir()) else None
             if restored_hash != original["base_hash"]:
                 raise EvidenceError("rollback snapshot has unknown changes")
+            base_revision_id = self._base_revision_id(original)
+            self._require_active_lessons(original["skill_name"], base_revision_id)
             rollback = {
                 "schema_version": 1, "revision_id": new_id("revision"),
-                "skill_name": original["skill_name"], "lesson_ids": original["lesson_ids"],
+                "skill_name": original["skill_name"], "lesson_ids": self._effective_lesson_ids(base_revision_id),
                 "content": (before / "SKILL.md").read_text(encoding="utf-8") if (before / "SKILL.md").is_file() else "",
                 "status": "publishing", "revision_type": "rollback", "rollback_of": revision_id,
                 "base_hash": original["after_hash"], "after_hash": restored_hash,
@@ -484,8 +565,22 @@ class SkillManager:
             }
             self._prepare_publication(rollback, before)
             self._record_publication_intent(rollback)
-            self._install_publication(rollback)
-            return self._complete_publication(rollback)
+            with self.store.transaction():
+                self._require_active_lessons(original["skill_name"], base_revision_id)
+                self._install_publication(rollback)
+                return self._complete_publication(rollback)
+
+    def _exports_by_destination(self) -> dict[Path, tuple[str, dict]]:
+        # Older ledgers can name the same installed package under multiple harnesses.
+        # Only its most recent export owns the bytes and any associated disable snapshot.
+        destinations = {}
+        for key, record in self.store.exports().items():
+            path = Path(record["destination"])
+            identity = path.parent.resolve() / path.name
+            previous = destinations.get(identity)
+            if previous is None or record["exported_at"] > previous[1]["exported_at"]:
+                destinations[identity] = (key, record)
+        return destinations
 
     def export(self, skill_name: str, harness: str, destination: Path | None = None, force: bool = False) -> dict:
         with skill_lock(self.root):
@@ -504,10 +599,9 @@ class SkillManager:
                 destination_root = destination or skill_root(harness)
                 if not destination_root:
                     raise ValidationError(f"unknown harness or missing destination: {harness}")
-                target = destination_root / skill_name
-                exports = self.store.exports()
-                key = f"{harness}:{skill_name}"
-                previous = exports.get(key)
+                target = destination_root.absolute() / skill_name
+                identity = target.parent.resolve() / skill_name
+                key, previous = self._exports_by_destination().get(identity, (f"{harness}:{skill_name}:{identity}", None))
                 if target.exists() and not force:
                     if not previous or package_hash(target) != previous.get("destination_hash"):
                         raise EvidenceError("destination has unmanaged changes; export refused")
@@ -540,11 +634,8 @@ class SkillManager:
                 return self.store.update_skill(skill_name, changes)
 
     def _inactive_lesson_ids(self, revision_id: str | None, lesson_ids: set[str] | None = None) -> list[str]:
-        if not revision_id:
-            return []
-        revision = self.store.get_revision(revision_id)
         inactive = []
-        for lesson_id in revision["lesson_ids"]:
+        for lesson_id in self._effective_lesson_ids(revision_id):
             if lesson_ids is not None and lesson_id not in lesson_ids:
                 continue
             try:
@@ -564,7 +655,7 @@ class SkillManager:
         """Read each published copy's own revision, including stale exports."""
         copies = []
         attention = []
-        exports = self.store.exports()
+        exports = self._exports_by_destination()
         for name, registry in self.store.registry().get("skills", {}).items():
             locations = [{
                 "skill_name": name, "kind": "canonical", "key": name, "record": registry,
@@ -575,13 +666,13 @@ class SkillManager:
                 "skill_name": name, "kind": "export", "key": key, "record": record,
                 "revision_id": record["revision_id"], "path": Path(record["destination"]),
                 "expected_hash": record["destination_hash"],
-            } for key, record in exports.items() if record["skill_name"] == name)
+            } for key, record in exports.values() if record["skill_name"] == name)
             invalid_locations = []
             for location in locations:
                 try:
                     selected = None if location["record"].get("state", "").startswith("disabl") else lesson_ids
                     inactive = self._inactive_lesson_ids(location["revision_id"], selected)
-                except KeyError as error:
+                except (KeyError, EvidenceError) as error:
                     attention.append({
                         "skill_name": name, "kind": "disable_error", "reason": str(error),
                         "target": str(location["path"]), "lesson_ids": [],

@@ -40,7 +40,7 @@ Return ONLY one JSON object with this shape:
 {{
   "task_id": "matching recall task_id, or a stable task identifier",
   "session_id": "{transcript.session_id}",
-  "applications": [{{"lesson_id": "recalled lesson id", "recall_id": "supplied usage_id", "result": "helped|harmed|no_effect|unknown", "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting this assessment"}}],
+  "applications": [{{"lesson_id": "recalled lesson id", "recall_id": "supplied usage_id", "evidence_turn": 1, "result": "helped|harmed|no_effect|unknown", "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting this assessment"}}],
   "lesson": null
 }}
 When a durable reusable lesson exists, replace lesson with:
@@ -49,10 +49,11 @@ Attach evidence directly to each lesson or application. Do not return observatio
 Distinguish external tool/test/user results from self-assessment; do not present self-assessment as external support.
 Do not create a lesson from a one-off narrative. Explain the mechanism in the rule only when the transcript supports it.
 Only link applications to lesson IDs present in the supplied recalls. Set recall_id to the matching usage_id, and task_id to its task_id.
+Set evidence_turn to the numbered transcript turn containing the outcome. It must have a known timestamp at or after recalled_at. For tool or test outcomes cite TOOL OUT, for user feedback cite USER, and for self-assessment cite ASSISTANT. Omit applications with no such evidence.
 If there is no clear evidence of reuse, return an empty applications list. Prefer the narrowest defensible scope and report counterexamples as harmed.
 Do not write files, advance cursors, mark lessons stable, or publish skills.
 
-Recalls made before this task (empty means no lesson may receive application evidence):
+Recalls eligible for a timestamped outcome in this transcript (empty means no lesson may receive application evidence):
 {recall_context}
 
 {render_transcript(transcript)}"""
