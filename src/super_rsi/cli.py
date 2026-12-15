@@ -171,6 +171,8 @@ def run(args: argparse.Namespace) -> Any:
         )
     if command == "auto":
         return _run_auto_command(args, root)
+    if command == "session-end":
+        return launch_session_end(root, args.source, json_data(args.data))
     engine = LearningEngine(root)
     manager = SkillManager(root, engine)
     if command == "doctor":
@@ -185,8 +187,6 @@ def run(args: argparse.Namespace) -> Any:
             "skills": engine.store.registry()["skills"],
             "transcripts": engine.store.transcript_count(),
         }
-    if command == "session-end":
-        return launch_session_end(root, args.source, json_data(args.data))
     if command == "recall":
         return engine.recall(
             args.query[0] if len(args.query) == 1 else args.query,
@@ -256,10 +256,14 @@ def print_human(command: str, result: dict[str, Any]) -> None:
             print(f"fallback reviewers: {', '.join(result['config']['fallback_reviewers'])}")
         print("next: super-rsi auto")
     elif command == "auto":
+        if result.get("status") == "skipped":
+            print(f"skipped: {result['reason']}")
+            return
         for source in result["sources"]:
             print(
                 f"{source['source']}: synced={source['synced']}, reviewed={source['reviewed']}, "
                 f"pending={source['pending']}, backoff={source['backoff']}, errors={len(source['errors'])}, "
+                f"skipped={len(source['skipped'])}, "
                 f"reviewer={source['reviewer']}, fallbacks={','.join(source['fallback_reviewers']) or 'none'}"
             )
             for review in source["reviews"]:

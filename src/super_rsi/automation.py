@@ -15,6 +15,7 @@ import tomllib
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
+from .adapters.base import is_worker_prompt, transcript_prompt, transcript_runs_auto
 from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
 from .engine import LearningEngine
@@ -24,7 +25,7 @@ from .repair import repair_with_failover, run_repair_worker, validate_repair_res
 from .schema import EXTERNAL_SOURCES, EvidenceError, ValidationError
 from .skills import DEFAULT_SKILL_ROOTS, SkillManager, skill_root
 from .store import Store
-from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, read_json, utc_now
+from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, is_internal_worker, read_json, utc_now
 
 SKILL_ROOTS = DEFAULT_SKILL_ROOTS
 LEARNING_SOURCES = ("kimi", "codex")
@@ -142,6 +143,8 @@ def launch_session_end(root: Path, source: str, payload: dict, popen=subprocess.
     session_id = payload.get("session_id")
     if not session_id or not isinstance(session_id, str):
         raise EvidenceError("SessionEnd payload is missing session_id")
+    if is_internal_worker():
+        return {"session_id": session_id, "source": source, "started": False, "reason": "internal learning worker"}
     root.mkdir(parents=True, exist_ok=True)
     command = [
         str(super_rsi_executable()), "--home", str(root.resolve()), "auto",
@@ -326,10 +329,12 @@ def notify_actions(root: Path, actions: list[dict], runner=subprocess.run) -> di
 
 
 def _select_pending_reviews(
-    store: Store, source: str, session_id: str | None, idle_seconds: int, max_reviews: int,
-) -> tuple[list[dict], int]:
+    store: Store, source: str, session_id: str | None, idle_seconds: int, max_reviews: int, adapter,
+) -> tuple[list[dict], int, list[dict]]:
     now = time.time()
     idle_events = []
+    skipped = []
+    session_status = {}
     for event in store.pending_transcripts():
         payload = event["payload"]
         if event["source"] != source and payload.get("source") != source:
@@ -337,6 +342,26 @@ def _select_pending_reviews(
         if session_id and payload.get("session_id") != session_id:
             continue
         source_file = payload.get("source_file")
+        key = source_file or event["event_id"]
+        if key not in session_status:
+            stored = store.transcripts_for_file(source_file) if source_file else [event]
+            transcripts = [transcript_from_event(item) for item in stored]
+            if any(transcript_runs_auto(transcript) for transcript in transcripts):
+                worker_status = True
+            elif source_file and Path(source_file).is_file():
+                worker_status = adapter.worker_session_status(Path(source_file))
+            else:
+                prompt = next((prompt for transcript in transcripts if (prompt := transcript_prompt(transcript))), "")
+                worker_status = is_worker_prompt(prompt) if prompt else None
+            session_status[key] = worker_status
+        worker_status = session_status[key]
+        if worker_status is None:
+            continue
+        if worker_status:
+            # Use the existing processed marker; skipped work creates no lesson or usage records.
+            store.mark_reviewed(event["event_id"], utc_now())
+            skipped.append({"event_id": event["event_id"], "reason": "internal learning session"})
+            continue
         if idle_seconds and source_file:
             try:
                 if now - Path(source_file).stat().st_mtime < idle_seconds:
@@ -346,7 +371,7 @@ def _select_pending_reviews(
         idle_events.append(event)
     ready = [event for event in idle_events if event["retry_after"] <= now]
     backoff = len(idle_events) - len(ready)
-    return ready[:max_reviews], backoff
+    return ready[:max_reviews], backoff, skipped
 
 
 def _review_pending(
@@ -458,6 +483,8 @@ def run_auto(
     fallback_adapters: list | None = None,
     repairer=run_repair_worker,
 ) -> dict:
+    if is_internal_worker():
+        return {"status": "skipped", "reason": "internal learning worker", "sources": [], "next": {"actions": []}}
     options = {
         "max_reviews": max_reviews, "idle_seconds": idle_seconds, "dry_run": dry_run,
         "timeout": timeout, "reviewer": reviewer, "notifier": notifier, "session_id": session_id,
@@ -558,8 +585,8 @@ def _run_auto(
             stop_invalid_skills()
         for name, adapter in adapters.items():
             synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
-            pending, backoff = _select_pending_reviews(
-                engine.store, name, session_id, idle_seconds, max_reviews,
+            pending, backoff, skipped = _select_pending_reviews(
+                engine.store, name, session_id, idle_seconds, max_reviews, adapter,
             )
             primary = review_adapter or adapter
             reviews, errors = ([], []) if dry_run else _review_pending(
@@ -572,6 +599,7 @@ def _run_auto(
                 "synced": len(synced),
                 "pending": len(pending),
                 "backoff": backoff,
+                "skipped": skipped,
                 "reviewed": len(reviews),
                 "reviews": reviews,
                 "errors": errors,

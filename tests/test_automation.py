@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from super_rsi import automation
+from super_rsi.adapters.base import clip, MAX_MESSAGE_CHARS
 from super_rsi.adapters.codex import CodexAdapter
 from super_rsi.adapters.kimi import KimiAdapter
 from super_rsi.automation import (
@@ -21,6 +22,7 @@ from super_rsi.engine import LearningEngine
 from super_rsi.schema import EvidenceError
 from super_rsi.review import ReviewUnavailableError
 from super_rsi.skills import SkillManager
+from super_rsi.util import WORKER_ENV_VAR
 
 
 def write_rollout(path: Path, workspace: Path, session: str) -> None:
@@ -36,6 +38,296 @@ def write_rollout(path: Path, workspace: Path, session: str) -> None:
 
 
 class AutomationTest(unittest.TestCase):
+    def test_pending_memory_workers_are_skipped_with_or_without_original_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            for source in ("codex", "kimi"):
+                for available in (True, False):
+                    session = f"memory-{source}-{available}"
+                    path = root / f"{session}.jsonl"
+                    prompt = "super-memory digest worker" if source == "codex" else "你是 super-memory 记忆系统的无人值守消化 worker。严格执行协议二。"
+                    turns = [{"role": "user", "text": prompt}]
+                    if available:
+                        record = {"type": "response_item", "payload": {"type": "message", "role": "user", "content": prompt}} if source == "codex" else {
+                            "type": "context.append_message", "message": {"role": "user", "content": prompt}}
+                        path.write_text(json.dumps(record) + "\n")
+                        turns = [{"role": "assistant", "text": "done"}]
+                    store.save_transcript({"event_id": session, "source": source, "start_offset": 0, "end_offset": 100,
+                        "created_at": "2026-12-15T00:00:00Z", "payload": {"source": source, "source_file": str(path),
+                        "session_id": session, "turns": turns}})
+            reviewer = mock.Mock(side_effect=AssertionError("memory worker must not be learned"))
+            adapters = {"codex": CodexAdapter(root / "sessions"), "kimi": KimiAdapter(root / "kimi")}
+            result = run_auto(home, adapters, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(sum(len(source["skipped"]) for source in result["sources"]), 4)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+            self.assertEqual(store.list_lessons(), [])
+            reviewer.assert_not_called()
+
+    def test_pending_memory_descendant_is_skipped_before_review(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = root / "sessions"
+            adapter = CodexAdapter(sessions)
+            parent = sessions / "parent.jsonl"
+            child = sessions / "child.jsonl"
+            sessions.mkdir()
+            parent.write_text("".join(json.dumps(record) + "\n" for record in [
+                {"type": "session_meta", "payload": {"id": "parent"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "super-memory digest worker"}},
+            ]))
+            child.write_text("".join(json.dumps(record) + "\n" for record in [
+                {"type": "session_meta", "payload": {"id": "child", "parent_thread_id": "parent"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "ordinary subtask"}},
+            ]))
+            store = automation.Store(root / "home")
+            store.save_transcript({"event_id": "child", "source": "codex", "start_offset": 0, "end_offset": 100,
+                "created_at": "2026-12-15T00:00:00Z", "payload": {"source": "codex", "source_file": str(child),
+                "session_id": "child", "turns": [{"role": "assistant", "text": "done"}]}})
+            reviewer = mock.Mock(side_effect=AssertionError("memory descendant must not be learned"))
+            result = run_auto(store.root, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 1)
+            self.assertEqual(store.pending_transcripts(), [])
+            reviewer.assert_not_called()
+
+    def test_late_auto_invocation_skips_all_pending_session_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            adapter = CodexAdapter(root / "sessions")
+            path = root / "sessions" / "ordinary.jsonl"
+            write_rollout(path, root, "ordinary")
+            store = automation.Store(home)
+            ingest = automation.HarnessIngest(store)
+            ingest.sync(adapter)
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "ready"}}) + "\n")
+            ingest.sync(adapter)
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "name": "exec", "input": 'await tools.exec_command({cmd:"super-rsi --home /tmp/state auto"});',
+                }}) + "\n")
+            reviewer = mock.Mock(side_effect=AssertionError("auto session must be excluded"))
+            result = run_auto(home, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(result["sources"][0]["synced"], 0)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 2)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+            self.assertEqual(store.list_lessons(), [])
+            reviewer.assert_not_called()
+
+    def test_missing_logs_use_actual_auto_calls_from_all_stored_segments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            for session_id, command in (("learning", "super-rsi auto"), ("normal", "echo 'super-rsi auto'")):
+                for offset, role, text in (
+                    (0, "user", "ordinary task"),
+                    (100, "tool", "exec_command: " + json.dumps({"cmd": command})),
+                    (200, "assistant", "done"),
+                ):
+                    store.save_transcript({
+                        "event_id": f"{session_id}-{offset}", "source": "codex", "start_offset": offset, "end_offset": offset + 100,
+                        "created_at": "2026-12-15T00:00:00Z",
+                        "payload": {"source": "codex", "source_file": str(root / f"{session_id}.jsonl"), "session_id": session_id,
+                                    "turns": [{"role": role, "text": text}]},
+                    })
+            def reviewer(adapter, transcript, **kwargs):
+                self.assertEqual(transcript.session_id, "normal")
+                return {"task_id": "normal", "session_id": "normal", "lesson": None, "applications": []}
+            result = run_auto(home, {"codex": CodexAdapter(root / "sessions")}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 3)
+            self.assertEqual(result["sources"][0]["reviewed"], 3)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+
+    def test_stored_auto_flag_survives_clipped_tool_text_and_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            for offset, runs_auto in ((0, False), (100, True)):
+                store.save_transcript({
+                    "event_id": str(offset), "source": "codex", "start_offset": offset, "end_offset": offset + 100,
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "payload": {"source": "codex", "source_file": str(root / "missing.jsonl"), "session_id": "learning",
+                                "turns": [{"role": "user" if offset == 0 else "tool", "text": "ordinary task" if offset == 0 else "exec_command: …[clipped]"}],
+                                "runs_auto": runs_auto},
+                })
+            adapters = {"codex": CodexAdapter(root / "sessions")}
+            preview = run_auto(home, adapters, None, dry_run=True)
+            self.assertEqual(len(preview["sources"][0]["skipped"]), 2)
+            self.assertEqual(len(store.pending_transcripts()), 2)
+            result = run_auto(home, adapters, None, idle_seconds=0)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 2)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_lessons(), [])
+
+    def test_pending_internal_sessions_are_skipped_even_without_source_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            adapters = {"codex": CodexAdapter(root / "sessions"), "kimi": KimiAdapter(root / "kimi")}
+            for source in adapters:
+                for available in (True, False):
+                    event_id = f"{source}-{available}"
+                    path = root / event_id / ("rollout.jsonl" if source == "codex" else "wire.jsonl")
+                    wrapper = "# AGENTS.md instructions\n<INSTRUCTIONS>global rules</INSTRUCTIONS>"
+                    prompt = "super-rsi review repair — internal task"
+                    turns = [{"role": "user", "text": wrapper}, {"role": "user", "text": prompt}]
+                    if available:
+                        path.parent.mkdir()
+                        if source == "codex":
+                            records = [{"type": "response_item", "payload": {"type": "message", "role": "user", "content": turn["text"]}} for turn in turns]
+                        else:
+                            records = [{"type": "context.append_message", "message": {"role": "user", "content": turn["text"]}} for turn in turns]
+                        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+                        # An already-ingested tail may contain no user prompt at all.
+                        turns = [{"role": "assistant", "text": "review complete"}]
+                    store.save_transcript({
+                        "event_id": event_id, "source": source, "start_offset": 0, "end_offset": 100,
+                        "created_at": "2026-12-15T00:00:00Z",
+                        "payload": {"source": source, "source_file": str(path), "session_id": event_id, "turns": turns},
+                    })
+                    store.mark_review_failure(event_id, "old worker error", 9999999999, "2026-12-15T00:00:00Z")
+            reviewer = mock.Mock(side_effect=AssertionError("internal session must not be reviewed"))
+            result = run_auto(home, adapters, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(sum(len(item["skipped"]) for item in result["sources"]), 4)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+            self.assertEqual(store.list_lessons(), [])
+            self.assertEqual(store.recent_failures(), [])
+            reviewer.assert_not_called()
+            repeated = run_auto(home, adapters, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(sum(len(item["skipped"]) for item in repeated["sources"]), 0)
+
+    def test_pending_normal_session_is_not_excluded_by_a_later_worker_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            adapter = CodexAdapter(root / "sessions")
+            path = root / "sessions" / "normal.jsonl"
+            write_rollout(path, root, "normal")
+            ingest = automation.HarnessIngest(store)
+            ingest.sync(adapter)
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": "super-rsi review is failing; fix it",
+                }}) + "\n")
+            ingest.sync(adapter)
+            reviewer = mock.Mock(return_value={"task_id": "normal", "session_id": "normal", "lesson": None, "applications": []})
+            result = run_auto(home, {"codex": adapter}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(result["sources"][0]["skipped"], [])
+            self.assertEqual(result["sources"][0]["reviewed"], 2)
+
+    def test_skipped_pending_preview_preserves_the_real_database(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            store.save_transcript({
+                "event_id": "internal", "source": "codex", "start_offset": 0, "end_offset": 100,
+                "created_at": "2026-12-15T00:00:00Z",
+                "payload": {"source": "codex", "source_file": str(root / "missing.jsonl"), "session_id": "internal", "turns": [
+                    {"role": "user", "text": "super-rsi learning — digest sessions"},
+                ]},
+            })
+            result = run_auto(home, {"codex": CodexAdapter(root / "sessions")}, None, dry_run=True)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 1)
+            self.assertIsNone(store.get_transcript("internal")["reviewed_at"])
+            self.assertEqual(len(store.pending_transcripts()), 1)
+
+    def test_missing_log_tails_use_the_original_stored_task(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            for session_id, prompt in (("internal", "super-rsi learning — digest"), ("normal", "fix super-rsi auto")):
+                source_file = str(root / f"{session_id}.jsonl")
+                for offset, text, role in ((0, prompt, "user"), (100, "super-rsi review is failing", "user"), (200, "done", "assistant")):
+                    event_id = f"{session_id}-{offset}"
+                    store.save_transcript({
+                        "event_id": event_id, "source": "codex", "start_offset": offset, "end_offset": offset + 100,
+                        "created_at": "2026-12-15T00:00:00Z",
+                        "payload": {"source": "codex", "source_file": source_file, "session_id": session_id, "turns": [
+                            {"role": role, "text": text},
+                        ]},
+                    })
+                    if offset == 0:
+                        store.mark_reviewed(event_id, "2026-12-15T00:00:00Z")
+            def reviewer(adapter, transcript, **kwargs):
+                self.assertEqual(transcript.session_id, "normal")
+                return {"task_id": "normal", "session_id": "normal", "lesson": None, "applications": []}
+            result = run_auto(home, {"codex": CodexAdapter(root / "sessions")}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 2)
+            self.assertEqual(result["sources"][0]["reviewed"], 2)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+
+    def test_pending_without_a_complete_task_is_deferred_with_or_without_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            wrapper = "# AGENTS.md instructions\n<INSTRUCTIONS>global rules</INSTRUCTIONS>"
+            for available in (True, False):
+                path = root / f"{available}.jsonl"
+                if available:
+                    path.write_text(json.dumps({"type": "response_item", "payload": {
+                        "type": "message", "role": "user", "content": wrapper,
+                    }}) + "\n")
+                store.save_transcript({
+                    "event_id": str(available), "source": "codex", "start_offset": 0, "end_offset": 100,
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "payload": {"source": "codex", "source_file": str(path), "session_id": str(available), "turns": [
+                        {"role": "user", "text": wrapper}, {"role": "assistant", "text": "ready"},
+                    ]},
+                })
+            reviewer = mock.Mock(side_effect=AssertionError("no complete task"))
+            result = run_auto(home, {"codex": CodexAdapter(root / "sessions")}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(result["sources"][0]["reviewed"], 0)
+            self.assertEqual(result["sources"][0]["skipped"], [])
+            self.assertEqual(len(store.pending_transcripts()), 2)
+            reviewer.assert_not_called()
+
+    def test_missing_log_legacy_clipped_wrapper_does_not_hide_internal_task(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            store = automation.Store(home)
+            wrapper = clip("# AGENTS.md instructions\n<INSTRUCTIONS>" + "rules " * 1000 + "</INSTRUCTIONS>", MAX_MESSAGE_CHARS)
+            self.assertNotIn("</INSTRUCTIONS>", wrapper)
+            store.save_transcript({
+                "event_id": "legacy-internal", "source": "codex", "start_offset": 0, "end_offset": 100,
+                "created_at": "2026-12-15T00:00:00Z",
+                "payload": {"source": "codex", "source_file": str(root / "missing.jsonl"), "session_id": "internal", "turns": [
+                    {"role": "user", "text": wrapper}, {"role": "user", "text": "super-rsi review internal task"},
+                ]},
+            })
+            reviewer = mock.Mock(side_effect=AssertionError("clipped wrapper hid an internal session"))
+            result = run_auto(home, {"codex": CodexAdapter(root / "sessions")}, None, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(len(result["sources"][0]["skipped"]), 1)
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_usage(), [])
+            reviewer.assert_not_called()
+
+    def test_internal_worker_cannot_launch_hook_or_auto_and_creates_no_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "absent-home"
+            popen = mock.Mock(side_effect=AssertionError("nested process"))
+            with mock.patch.dict(os.environ, {WORKER_ENV_VAR: "1"}):
+                hook = launch_session_end(home, "codex", {"hook_event_name": "SessionEnd", "session_id": "internal"}, popen=popen)
+                result = run_auto(home, {}, None)
+            self.assertFalse(hook["started"])
+            self.assertEqual(result["status"], "skipped")
+            self.assertFalse(home.exists())
+            popen.assert_not_called()
+
     def test_harmless_reviews_only_run_initial_skill_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

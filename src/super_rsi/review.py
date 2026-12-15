@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .adapters.base import WORKER_PROMPT_PREFIX, Transcript, Turn, render_transcript
 from .schema import ValidationError
+from .util import worker_environment
 
 
 class ReviewUnavailableError(RuntimeError):
@@ -73,7 +74,9 @@ def extract_json_object(text: str) -> dict:
 
 def run_review_worker(adapter, transcript: Transcript, timeout: float = 600, recalls=None) -> dict:
     command = adapter.review_command(build_review_prompt(transcript, recalls))
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    completed = subprocess.run(
+        command, capture_output=True, text=True, timeout=timeout, check=False, env=worker_environment(),
+    )
     if completed.returncode:
         raise ReviewUnavailableError(f"review worker failed with exit code {completed.returncode}: {completed.stderr[-1000:]}")
     return extract_json_object(completed.stdout)
@@ -146,4 +149,5 @@ def transcript_from_event(event: dict) -> Transcript:
         started_at=payload.get("started_at", ""),
         source_file=payload["source_file"],
         turns=[Turn(**turn) for turn in payload["turns"]],
+        runs_auto=payload.get("runs_auto") is True,
     )

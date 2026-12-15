@@ -85,6 +85,7 @@ class RepairWorkerTest(unittest.TestCase):
         with mock.patch("super_rsi.repair.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(REPLACE_RESPONSE), stderr="")) as worker:
             self.assertEqual(run_repair_worker(adapter, self.lesson, self.usages, timeout=12), REPLACE_RESPONSE)
         self.assertEqual(worker.call_args.kwargs["timeout"], 12)
+        self.assertEqual(worker.call_args.kwargs["env"]["SUPER_RSI_WORKER"], "1")
         with mock.patch("super_rsi.repair.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="quota exhausted")):
             with self.assertRaises(ReviewUnavailableError):
                 run_repair_worker(adapter, self.lesson, self.usages)

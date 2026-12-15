@@ -262,6 +262,13 @@ class Store:
             raise KeyError(f"transcript not found: {event_id}")
         return self._decode(row, ("payload",))
 
+    def transcripts_for_file(self, source_file: str) -> list[dict[str, Any]]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM transcripts WHERE source_file = ? ORDER BY start_offset", (source_file,),
+            ).fetchall()
+        return [self._decode(row, ("payload",)) for row in rows]
+
     def pending_transcripts(
         self, source: str | None = None, session_id: str | None = None, respect_backoff: bool = False
     ) -> list[dict[str, Any]]:

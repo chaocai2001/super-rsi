@@ -2,7 +2,9 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.6.1**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.1)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+0.6.1 修复内部学习会话反复进入经验提取的问题：排除 Super-RSI 评审、修订、学习调度及 super-memory 蒸馏会话，并在评审旧积压时重新检查。普通任务中的命令讨论和打印示例继续正常处理。从 0.6.0 升级沿用现有数据库和历史记录。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -15,7 +17,7 @@
 | `UsageRecord` | 每次练习与反馈的记录 | 关联 Lesson 和 session/task，保存召回时间、结果、来源与摘要 |
 | Skill | 练熟后整理的操作指南 | `SKILL.md` 及可选脚本、参考资料；保留来源 Lesson 和发布版本，可导出给不同 harness |
 
-0.6.0 的学习业务对象只有 **Lesson + UsageRecord**；日志队列、处理进度和 Skill 发布版本另作为运行与发布数据保存。
+学习业务对象只有 **Lesson + UsageRecord**；日志队列、处理进度和 Skill 发布版本另作为运行与发布数据保存。
 
 ```mermaid
 flowchart TD
@@ -63,6 +65,14 @@ flowchart TD
 ### 日志：经历如何进入学习流程
 
 日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，退避后重试。
+
+内部评审、修订会话使用 `super-rsi review` 前缀；创建专门用于学习调度的会话时，其第一条任务消息应以 `super-rsi learning` 加空白开头。收集会去除开头的上下文包装并保留同一消息中后接的任务正文，尚未写出完整任务消息的日志暂缓处理；旧积压在评审前也会复查，内部片段标记为已处理并在 `skipped` 中报告，不生成 Lesson 或 UsageRecord。原始日志存在时以完整会话的首条任务消息为准；日志缺失时按偏移顺序查找数据库已保存的首条任务，避免误判后续增量片段。
+
+即使首条消息没有专用前缀，会话中实际通过终端工具调用 `super-rsi auto` 也会使整个会话退出学习，包括此前尚未评审的片段。检测覆盖直接命令、绝对路径、Python 模块入口及 Codex 的 JavaScript 终端包装调用；用户或助手讨论命令、打印示例、工具输出中的命令文本都不会触发排除。日志片段在工具参数被截断前保存 `runs_auto` 标记，日志缺失时结合所有已保存片段复查。无法静态识别的动态调用仍应使用专用学习会话前缀。
+
+评审和修订子进程继承 `SUPER_RSI_WORKER=1`，其 SessionEnd 钩子及嵌套 `auto` 调用直接退出，避免递归启动学习。Codex 继续使用 `--ephemeral`。这些保护不需要会话黑名单或数据库结构变更。
+
+Super-RSI 也会排除 super-memory 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
 
 ### Lesson：经验如何获得、失去信任
 
@@ -318,7 +328,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 ## 数据格式
 
-0.6.0 只支持当前 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+0.6.1 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
 未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 

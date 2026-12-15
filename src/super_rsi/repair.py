@@ -6,6 +6,7 @@ import subprocess
 from .adapters.base import WORKER_PROMPT_PREFIX, clip
 from .review import ReviewUnavailableError, worker_with_failover
 from .schema import ValidationError, require_enum
+from .util import worker_environment
 
 REPAIR_ACTIONS = frozenset({"replace", "archive", "defer"})
 
@@ -88,7 +89,7 @@ def validate_repair_response(response: dict) -> dict:
 def run_repair_worker(adapter, lesson: dict, usages: list[dict], timeout: float = 60) -> dict:
     completed = subprocess.run(
         adapter.review_command(build_repair_prompt(lesson, usages)),
-        capture_output=True, text=True, timeout=timeout, check=False,
+        capture_output=True, text=True, timeout=timeout, check=False, env=worker_environment(),
     )
     if completed.returncode:
         raise ReviewUnavailableError(

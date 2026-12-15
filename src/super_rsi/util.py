@@ -9,6 +9,16 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+WORKER_ENV_VAR = "SUPER_RSI_WORKER"
+
+
+def worker_environment() -> dict[str, str]:
+    return {**os.environ, WORKER_ENV_VAR: "1"}
+
+
+def is_internal_worker() -> bool:
+    return os.environ.get(WORKER_ENV_VAR) == "1"
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")

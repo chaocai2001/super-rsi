@@ -28,6 +28,54 @@ def write_rollout(path: Path, workspace: Path, session: str, output: str) -> Non
 
 
 class CliEndToEndTest(unittest.TestCase):
+    def test_auto_excludes_its_execution_chat_and_old_pending_segment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            sessions = root / "sessions"
+            workspace = root / "workspace"
+            workspace.mkdir()
+            path = sessions / "learning.jsonl"
+            write_rollout(path, workspace, "learning", "ready")
+            from super_rsi.adapters.codex import CodexAdapter
+            from super_rsi.ingest import HarnessIngest
+            store = Store(home)
+            HarnessIngest(store).sync(CodexAdapter(sessions))
+            command = [sys.executable, "-m", "super_rsi.cli", "--home", str(home),
+                       "--codex-sessions", str(sessions), "auto", "--source", "codex", "--idle-seconds", "0", "--json"]
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": f"super-rsi --home {home} auto"}),
+                }}) + "\n")
+            completed = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "CODEX_BIN": str(root / "must-not-run")})
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            source = json.loads(completed.stdout)["sources"][0]
+            self.assertEqual(source["synced"], 0)
+            self.assertEqual(source["reviewed"], 0)
+            self.assertEqual(len(source["skipped"]), 1)
+            self.assertEqual(source["errors"], [])
+            self.assertEqual(store.pending_transcripts(), [])
+            self.assertEqual(store.list_lessons(), [])
+
+    def test_internal_worker_cli_skips_learning_before_creating_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "absent-home"
+            environment = {**os.environ, "SUPER_RSI_WORKER": "1"}
+            command = [sys.executable, "-m", "super_rsi.cli", "--home", str(home)]
+            for arguments in (
+                ["auto", "--json"],
+                ["session-end", "--source", "codex", "--data", json.dumps({"hook_event_name": "SessionEnd", "session_id": "internal"})],
+            ):
+                with self.subTest(arguments=arguments):
+                    completed = subprocess.run([*command, *arguments], capture_output=True, text=True, env=environment)
+                    self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                    self.assertEqual(json.loads(completed.stdout)["reason"], "internal learning worker")
+                    self.assertFalse(home.exists())
+            completed = subprocess.run([*command, "auto"], capture_output=True, text=True, env=environment)
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertIn("skipped: internal learning worker", completed.stdout)
+            self.assertFalse(home.exists())
+
     def test_cli_failover_uses_backup_once_per_event_and_skips_failed_primary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -43,6 +91,7 @@ class CliEndToEndTest(unittest.TestCase):
             failing.write_text(
                 f"#!{sys.executable}\n"
                 "import os,sys\n"
+                "assert os.environ['SUPER_RSI_WORKER']=='1'\n"
                 "with open(os.environ['FAIL_COUNTER'],'a') as f: f.write('x')\n"
                 "print('HTTP 503',file=sys.stderr)\n"
                 "sys.exit(1)\n"
@@ -50,7 +99,8 @@ class CliEndToEndTest(unittest.TestCase):
             backup = root / "backup-kimi"
             backup.write_text(
                 f"#!{sys.executable}\n"
-                "import json,re,sys\n"
+                "import json,os,re,sys\n"
+                "assert os.environ['SUPER_RSI_WORKER']=='1'\n"
                 "session=re.search(r'# Session: ([^\\n]+)',sys.argv[-1]).group(1)\n"
                 "print(json.dumps({'task_id':'task-'+session,'session_id':session,'applications':[],'lesson':None}))\n"
             )

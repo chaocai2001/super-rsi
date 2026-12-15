@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..invocations import tool_runs_auto
+
 WORKER_PROMPT_PREFIX = "super-rsi review"
+LEGACY_MEMORY_WORKER_PREFIX = "你是 super-memory 记忆系统的无人值守消化 worker"
+MEMORY_WORKER_PROMPT_PREFIXES = ("super-memory digest", LEGACY_MEMORY_WORKER_PREFIX)
+WORKER_PROMPT_PREFIXES = (WORKER_PROMPT_PREFIX, "super-rsi learning", *MEMORY_WORKER_PROMPT_PREFIXES)
 MAX_MESSAGE_CHARS = 4000
 MAX_TOOL_CHARS = 1200
+CONTEXT_WRAPPER = re.compile(
+    r"^(?:# AGENTS\.md instructions(?: for [^\n]+)?\r?\n\s*<INSTRUCTIONS>.*?</INSTRUCTIONS>"
+    r"|<(?P<tag>environment_context|app-context|user_instructions)(?:\s[^>]*|)>.*?</(?P=tag)>)",
+    re.DOTALL,
+)
+CONTEXT_WRAPPER_START = re.compile(
+    r"^(?:# AGENTS\.md instructions(?: for [^\n]+)?\r?\n\s*<INSTRUCTIONS>"
+    r"|<(?:environment_context|app-context|user_instructions)(?:\s|>))",
+)
 
 
 @dataclass
@@ -24,6 +39,7 @@ class Transcript:
     started_at: str
     source_file: str
     turns: list[Turn] = field(default_factory=list)
+    runs_auto: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -36,6 +52,7 @@ class Transcript:
                 {"role": turn.role, "text": turn.text, "timestamp": turn.timestamp}
                 for turn in self.turns
             ],
+            "runs_auto": self.runs_auto,
         }
 
 
@@ -101,8 +118,56 @@ def first_user_prompt(path: Path, user_text) -> str:
     return ""
 
 
+def file_runs_auto(path: Path, tool_calls) -> bool:
+    try:
+        with path.open("rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break
+                for record in decode_records(line):
+                    if any(tool_runs_auto(name, arguments) for name, arguments in tool_calls(record)):
+                        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def transcript_runs_auto(transcript: Transcript) -> bool:
+    return transcript.runs_auto or any(
+        tool_runs_auto(name, arguments)
+        for turn in transcript.turns if turn.role == "tool"
+        for name, separator, arguments in [turn.text.partition(": ")] if separator
+    )
+
+
 def is_worker_prompt(text: str) -> bool:
-    return text.strip().startswith(WORKER_PROMPT_PREFIX)
+    text = text.strip()
+    return any(
+        text == prefix or (text.startswith(prefix) and (
+            text[len(prefix):len(prefix) + 1].isspace()
+            or (prefix == LEGACY_MEMORY_WORKER_PREFIX and text[len(prefix):len(prefix) + 1] in {"。", ".", "：", ":"})
+        ))
+        for prefix in WORKER_PROMPT_PREFIXES
+    )
+
+
+def is_memory_worker_prompt(text: str) -> bool:
+    return is_worker_prompt(text) and text.strip().startswith(MEMORY_WORKER_PROMPT_PREFIXES)
+
+
+def strip_context_wrappers(text: str) -> str:
+    text = text.strip()
+    while match := CONTEXT_WRAPPER.match(text):
+        text = text[match.end():].strip()
+    # Old stored messages can end inside a wrapper after transcript clipping.
+    return "" if CONTEXT_WRAPPER_START.match(text) else text
+
+
+def transcript_prompt(transcript: Transcript) -> str:
+    return next((
+        prompt for turn in transcript.turns
+        if turn.role == "user" and (prompt := strip_context_wrappers(turn.text))
+    ), "")
 
 
 def render_transcript(transcript: Transcript, max_chars: int = 24000) -> str:

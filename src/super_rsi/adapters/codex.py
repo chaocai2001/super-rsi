@@ -13,10 +13,14 @@ from .base import (
     clip,
     content_text,
     decode_records,
+    file_runs_auto,
     first_user_prompt,
+    is_memory_worker_prompt,
     is_worker_prompt,
     read_complete_chunk,
+    strip_context_wrappers,
 )
+from ..invocations import tool_runs_auto
 
 TEXT_TYPES = frozenset({"input_text", "output_text", "text"})
 
@@ -34,16 +38,63 @@ class CodexAdapter:
             return []
         expected = str(workspace.resolve()) if workspace else None
         files = []
-        for path in sorted(self.sessions_dir.rglob("*.jsonl")):
-            metadata = self._metadata(path)
+        entries = [(path, self._metadata(path)) for path in sorted(self.sessions_dir.rglob("*.jsonl"))]
+        metadata_index = {metadata.get("id") or metadata.get("session_id"): (path, metadata)
+                          for path, metadata in entries}
+        for path, metadata in entries:
             if expected and metadata.get("cwd") != expected:
                 continue
             if session_id and metadata.get("id") != session_id:
                 continue
-            if is_worker_prompt(first_user_prompt(path, self._user_text)):
+            if self.worker_session_status(path, metadata_index) is not False:
                 continue
             files.append(path)
         return files
+
+    def worker_session_status(self, path: Path, metadata_index: dict | None = None) -> bool | None:
+        prompt = first_user_prompt(path, self._user_text)
+        if is_worker_prompt(prompt) or file_runs_auto(path, self._tool_calls):
+            return True
+        metadata = self._metadata(path)
+        parent = self._parent_id(metadata)
+        if parent:
+            if metadata_index is None:
+                metadata_index = {}
+                for candidate in self.sessions_dir.rglob("*.jsonl"):
+                    meta = self._metadata(candidate)
+                    metadata_index[meta.get("id") or meta.get("session_id")] = (candidate, meta)
+            visited = set()
+            while parent and parent not in visited:
+                visited.add(parent)
+                entry = metadata_index.get(parent)
+                if entry is None:
+                    break
+                parent_path, parent_meta = entry
+                if is_memory_worker_prompt(first_user_prompt(parent_path, self._user_text)):
+                    return True
+                parent = self._parent_id(parent_meta)
+        return False if prompt else None
+
+    @staticmethod
+    def _parent_id(metadata: dict) -> str | None:
+        parent = metadata.get("parent_thread_id") or metadata.get("forked_from_id")
+        source = metadata.get("source") or {}
+        subagent = source.get("subagent") if isinstance(source, dict) else None
+        if not parent and isinstance(subagent, dict):
+            spawn = subagent.get("thread_spawn") or {}
+            parent = subagent.get("parent_thread_id") or (spawn.get("parent_thread_id") if isinstance(spawn, dict) else None)
+        if not parent and metadata.get("id") and metadata.get("session_id") != metadata["id"]:
+            parent = metadata.get("session_id")
+        return parent
+
+    @staticmethod
+    def _tool_calls(record: dict):
+        payload = record.get("payload") or {}
+        if (
+            record.get("type") == "response_item" and isinstance(payload, dict)
+            and payload.get("type") in {"custom_tool_call", "function_call"}
+        ):
+            yield payload.get("name", ""), payload.get("input") or payload.get("arguments") or ""
 
     def parse_file(self, path: Path, offset: int = 0) -> tuple[Transcript | None, int]:
         chunk, end_offset = read_complete_chunk(path, offset)
@@ -58,6 +109,8 @@ class CodexAdapter:
             source_file=str(path),
         )
         for record in decode_records(chunk):
+            if any(tool_runs_auto(name, arguments) for name, arguments in self._tool_calls(record)):
+                transcript.runs_auto = True
             payload = record.get("payload") or {}
             if record.get("type") != "response_item" or not isinstance(payload, dict):
                 continue
@@ -68,7 +121,9 @@ class CodexAdapter:
                 if role not in {"user", "assistant"}:
                     continue
                 text = content_text(payload.get("content"), TEXT_TYPES)
-                if not text.strip() or self._is_wrapper(text):
+                if role == "user":
+                    text = strip_context_wrappers(text)
+                if not text.strip():
                     continue
                 transcript.turns.append(Turn(role, clip(text, MAX_MESSAGE_CHARS), timestamp))
             elif payload_type in {"custom_tool_call", "function_call"}:
@@ -104,8 +159,7 @@ class CodexAdapter:
             or payload.get("type") != "message" or payload.get("role") != "user"
         ):
             return ""
-        text = content_text(payload.get("content"), TEXT_TYPES)
-        return "" if CodexAdapter._is_wrapper(text) else text
+        return strip_context_wrappers(content_text(payload.get("content"), TEXT_TYPES))
 
     @staticmethod
     def _session_id(path: Path) -> str:
@@ -122,8 +176,3 @@ class CodexAdapter:
             if record.get("type") == "session_meta":
                 return record.get("payload") or {}
         return {}
-
-    @staticmethod
-    def _is_wrapper(text: str) -> bool:
-        head = text.lstrip()[:120]
-        return head.startswith(("<environment_context", "<app-context", "<user_instructions"))

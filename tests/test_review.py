@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import json
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ from super_rsi.review import (
     review_with_failover, run_review_worker,
 )
 from super_rsi.schema import EvidenceError, ValidationError
+from super_rsi.util import WORKER_ENV_VAR
 
 
 class FailoverTest(unittest.TestCase):
@@ -106,6 +109,17 @@ class FailoverTest(unittest.TestCase):
 
 
 class ReviewTest(unittest.TestCase):
+    def test_review_worker_environment_is_marked_without_changing_parent(self) -> None:
+        transcript = Transcript("codex", "session-a", "/workspace", "", "rollout.jsonl")
+        response = {"task_id": "task-a", "session_id": "session-a", "lesson": None, "applications": []}
+        adapter = SimpleNamespace(review_command=lambda prompt: ["worker", prompt])
+        with mock.patch.dict(os.environ, {"RSI_TEST_SETTING": "kept", WORKER_ENV_VAR: "0"}):
+            with mock.patch("super_rsi.review.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(response))) as worker:
+                self.assertEqual(run_review_worker(adapter, transcript), response)
+            self.assertEqual(worker.call_args.kwargs["env"][WORKER_ENV_VAR], "1")
+            self.assertEqual(worker.call_args.kwargs["env"]["RSI_TEST_SETTING"], "kept")
+            self.assertEqual(os.environ[WORKER_ENV_VAR], "0")
+
     def test_worker_output_is_parsed_and_applied_atomically_and_idempotently(self) -> None:
         text = "worker reasoning\n```json" + """{
           "task_id": "task-a", "session_id": "session-a",

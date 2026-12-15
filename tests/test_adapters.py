@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from super_rsi.adapters.base import is_worker_prompt, strip_context_wrappers
 from super_rsi.adapters.codex import CodexAdapter
 from super_rsi.adapters.kimi import KimiAdapter
 from super_rsi.ingest import HarnessIngest
@@ -19,6 +20,18 @@ def write_jsonl(path: Path, records: list[dict], trailing_newline: bool = True) 
 
 
 class KimiAdapterTest(unittest.TestCase):
+    def test_memory_workers_are_excluded_but_ordinary_discussion_is_kept(self) -> None:
+        self.set_state("super-memory digest metadata")
+        wrapper = "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>"
+        for prompt in ("super-memory digest worker", "你是 super-memory 记忆系统的无人值守消化 worker。严格执行协议二。"):
+            with self.subTest(prompt=prompt):
+                write_jsonl(self.wire, [{"type": "context.append_message", "message": {"role": "user", "content": wrapper}},
+                                       {"type": "context.append_message", "message": {"role": "user", "content": prompt}}])
+                self.assertEqual(self.adapter.find_log_files(), [])
+        write_jsonl(self.wire, [{"type": "context.append_message", "message": {"role": "user", "content": "Explain super-memory digest"}},
+                               {"type": "context.append_message", "message": {"role": "user", "content": "super-memory digest later text"}}])
+        self.assertEqual(self.adapter.find_log_files(), [self.wire])
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.home = Path(self.temporary.name)
@@ -105,8 +118,169 @@ class KimiAdapterTest(unittest.TestCase):
                 self.assertEqual(self.adapter.find_log_files(), [self.wire])
                 self.assertEqual(probe.call_count, 1)
 
+    def test_worker_probe_skips_context_and_preserves_later_normal_work(self) -> None:
+        self.set_state("super-rsi review later text")
+        def message(text):
+            return {"type": "context.append_message", "message": {"role": "user", "content": text}}
+        wrapper = "# AGENTS.md instructions\n<INSTRUCTIONS>global rules</INSTRUCTIONS>"
+        for prompt, excluded in (("super-rsi review repair task", True), ("ordinary task", False)):
+            with self.subTest(prompt=prompt):
+                write_jsonl(self.wire, [message(wrapper), message(prompt)])
+                self.assertEqual(not bool(self.adapter.find_log_files()), excluded)
+
+    def test_auto_invocation_is_excluded_in_all_kimi_tool_event_formats(self) -> None:
+        self.set_state()
+        user = {"type": "context.append_message", "message": {"role": "user", "content": "digest sessions"}}
+        call = {"name": "Shell", "arguments": {"command": "super-rsi auto --json"}}
+        for event in (
+            {"type": "context.append_loop_event", "event": {"type": "tool.call", **call}},
+            {"type": "context.append_message", "message": {"role": "assistant", "toolCalls": [call]}},
+            {"type": "agent.message.appended", "message": {"message": {"role": "assistant", "toolCalls": [call]}}},
+        ):
+            with self.subTest(event=event):
+                write_jsonl(self.wire, [user, event])
+                self.assertEqual(self.adapter.find_log_files(), [])
+                transcript, _ = self.adapter.parse_file(self.wire)
+                self.assertTrue(transcript.runs_auto)
+
+    def test_kimi_command_mentions_and_tool_output_are_kept(self) -> None:
+        self.set_state()
+        write_jsonl(self.wire, [
+            {"type": "context.append_message", "message": {"role": "user", "content": "explain super-rsi auto"}},
+            {"type": "context.append_loop_event", "event": {"type": "tool.call", "name": "Shell", "arguments": {"command": "echo 'super-rsi auto'"}}},
+            {"type": "context.append_loop_event", "event": {"type": "tool.result", "result": {"output": "super-rsi auto"}}},
+        ])
+        self.assertEqual(self.adapter.find_log_files(), [self.wire])
+        transcript, _ = self.adapter.parse_file(self.wire)
+        self.assertFalse(transcript.runs_auto)
+
 
 class CodexAdapterTest(unittest.TestCase):
+    def test_memory_workers_and_descendants_are_excluded_across_parent_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = CodexAdapter(root)
+            parent = root / "parent.jsonl"
+            child = root / "child.jsonl"
+            write_jsonl(parent, [{"type": "session_meta", "payload": {"id": "parent", "cwd": "/another/project"}},
+                                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "super-memory digest worker"}}])
+            for relationship in (
+                {"parent_thread_id": "parent"}, {"forked_from_id": "parent"}, {"session_id": "parent"},
+                {"source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}},
+            ):
+                with self.subTest(relationship=relationship):
+                    write_jsonl(child, [{"type": "session_meta", "payload": {"id": "child", "cwd": str(root), **relationship}},
+                                       {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "ordinary subtask"}}])
+                    self.assertEqual(adapter.find_log_files(), [])
+                    self.assertEqual(adapter.find_log_files(workspace=root, session_id="child"), [])
+                    self.assertTrue(adapter.worker_session_status(child))
+
+    def test_memory_discussion_and_unrelated_parent_cycles_are_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = CodexAdapter(root)
+            for session, parent in (("first", "second"), ("second", "first")):
+                write_jsonl(root / f"{session}.jsonl", [
+                    {"type": "session_meta", "payload": {"id": session, "parent_thread_id": parent}},
+                    {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "Explain super-memory digest"}},
+                    {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "super-memory digest later text"}},
+                ])
+            self.assertEqual(len(adapter.find_log_files()), 2)
+
+    def test_actual_auto_tool_invocation_excludes_an_ordinary_first_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            adapter = CodexAdapter(Path(directory))
+            user = {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "digest sessions"}}
+            for payload in (
+                {"type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": "super-rsi auto"})},
+                {"type": "custom_tool_call", "name": "exec", "input": 'text(await tools.exec_command({cmd:"super-rsi auto"}));'},
+            ):
+                with self.subTest(payload=payload):
+                    write_jsonl(path, [user, {"type": "response_item", "payload": payload}])
+                    self.assertEqual(adapter.find_log_files(), [])
+                    transcript, _ = adapter.parse_file(path)
+                    self.assertTrue(transcript.runs_auto)
+
+    def test_late_long_auto_command_is_detected_before_tool_text_clipping(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            adapter = CodexAdapter(Path(directory))
+            write_jsonl(path, [{"type": "response_item", "payload": {"type": "message", "role": "user", "content": "normal task"}}])
+            offset = path.stat().st_size
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": "echo '" + "x" * 2000 + "'; super-rsi auto"}),
+                }}) + "\n")
+            transcript, _ = adapter.parse_file(path, offset)
+            self.assertTrue(transcript.runs_auto)
+            self.assertTrue(transcript.as_dict()["runs_auto"])
+            self.assertNotIn("super-rsi auto", transcript.turns[0].text)
+            self.assertEqual(adapter.find_log_files(), [])
+
+    def test_codex_mentions_printed_commands_and_unfinished_calls_are_not_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            adapter = CodexAdapter(Path(directory))
+            records = [
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "explain super-rsi auto"}},
+                {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": "echo 'super-rsi auto'"})}},
+                {"type": "response_item", "payload": {"type": "function_call_output", "output": 'exec_command: {"cmd":"super-rsi auto"}'}},
+            ]
+            write_jsonl(path, records)
+            self.assertEqual(adapter.find_log_files(), [path])
+            with path.open("a") as handle:
+                handle.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": "super-rsi auto"}),
+                }}))
+            self.assertEqual(adapter.find_log_files(), [path])
+            with path.open("a") as handle:
+                handle.write("\n")
+            self.assertEqual(adapter.find_log_files(), [])
+
+    def test_wrapped_review_repair_and_learning_sessions_are_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            adapter = CodexAdapter(Path(directory))
+            def message(text):
+                return {"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+                }}
+            wrapper = "# AGENTS.md instructions\n\n<INSTRUCTIONS>global rules</INSTRUCTIONS>"
+            for prompt in ("super-rsi review task", "super-rsi review repair task", "super-rsi learning — digest sessions"):
+                with self.subTest(prompt=prompt):
+                    write_jsonl(path, [message(wrapper), message("<environment_context>setup</environment_context>"), message(prompt)])
+                    self.assertEqual(adapter.find_log_files(), [])
+                    write_jsonl(path, [message(wrapper + "\n\n" + prompt)])
+                    self.assertEqual(adapter.find_log_files(), [])
+            for prompt in ("请运行 super-rsi auto 提取经验", "Explain super-rsi review", "super-rsi reviewer is failing"):
+                with self.subTest(prompt=prompt):
+                    write_jsonl(path, [message(wrapper), message(prompt)])
+                    self.assertEqual(adapter.find_log_files(), [path])
+                    transcript, _ = adapter.parse_file(path)
+                    self.assertEqual([turn.text for turn in transcript.turns], [prompt])
+                    write_jsonl(path, [message(wrapper + "\n\n" + prompt)])
+                    self.assertEqual(adapter.find_log_files(), [path])
+                    transcript, _ = adapter.parse_file(path)
+                    self.assertEqual([turn.text for turn in transcript.turns], [prompt])
+
+    def test_incomplete_first_task_is_not_ingested(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            records = [
+                {"type": "session_meta", "payload": {"id": "worker"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "super-rsi review task"}},
+            ]
+            write_jsonl(path, records, trailing_newline=False)
+            store = Store(Path(directory) / "store")
+            adapter = CodexAdapter(Path(directory))
+            self.assertEqual(HarnessIngest(store).sync(adapter), [])
+            self.assertEqual(store.cursor(str(path)), 0)
+            with path.open("a") as handle:
+                handle.write("\n")
+            self.assertEqual(HarnessIngest(store).sync(adapter), [])
+            self.assertEqual(store.transcript_count(), 0)
+
     def test_worker_probe_skips_wrappers_and_stops_at_first_user(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rollout.jsonl"
@@ -157,6 +331,27 @@ class CodexAdapterTest(unittest.TestCase):
             self.assertEqual(second.turns[0].text, "12 passed")
             self.assertEqual(second.session_id, "session-b")
             self.assertEqual(end, path.stat().st_size)
+
+
+class WorkerPromptTest(unittest.TestCase):
+    def test_combined_context_preserves_the_trailing_task(self) -> None:
+        wrapper = "# AGENTS.md instructions for /workspace/project\n<INSTRUCTIONS>global rules</INSTRUCTIONS>"
+        context = "<environment_context>setup</environment_context>"
+        self.assertEqual(strip_context_wrappers(wrapper + "\n" + context), "")
+        self.assertEqual(strip_context_wrappers(wrapper + "\n" + context + "\nFix the login crash"), "Fix the login crash")
+        self.assertEqual(strip_context_wrappers("Explain # AGENTS.md instructions"), "Explain # AGENTS.md instructions")
+        self.assertEqual(strip_context_wrappers("# AGENTS.md instructions\n<INSTRUCTIONS>clipped rules"), "")
+        self.assertEqual(strip_context_wrappers("<environment_context>clipped setup"), "")
+        self.assertEqual(strip_context_wrappers("<environment_contextual>ordinary task"), "<environment_contextual>ordinary task")
+
+    def test_only_reserved_prefix_at_the_start_marks_a_worker(self) -> None:
+        for text in ("super-rsi review", " super-rsi review\nrepair", "super-rsi learning — digest",
+                     "super-memory digest worker", "你是 super-memory 记忆系统的无人值守消化 worker。严格执行协议二。"):
+            self.assertTrue(is_worker_prompt(text), text)
+        for text in ("super-rsi reviewer", "super-rsi learningish", "Discuss super-rsi review", "`super-rsi review`",
+                     "super-memory digester", "Discuss super-memory digest", "`super-memory digest`",
+                     "请检查你是 super-memory 记忆系统的无人值守消化 worker这句提示"):
+            self.assertFalse(is_worker_prompt(text), text)
 
 
 if __name__ == "__main__":

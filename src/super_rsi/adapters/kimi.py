@@ -14,10 +14,13 @@ from .base import (
     clip,
     content_text,
     decode_records,
+    file_runs_auto,
     first_user_prompt,
     is_worker_prompt,
     read_complete_chunk,
+    strip_context_wrappers,
 )
+from ..invocations import tool_runs_auto
 
 
 class KimiAdapter:
@@ -40,7 +43,7 @@ class KimiAdapter:
                 continue
             if session_id and state.get("id") != session_id:
                 continue
-            if self._is_worker(path, state):
+            if self.worker_session_status(path, state) is not False:
                 continue
             files.append(path)
         return files
@@ -59,6 +62,8 @@ class KimiAdapter:
             source_file=str(path),
         )
         for record in decode_records(chunk):
+            if any(tool_runs_auto(name, arguments) for name, arguments in self._tool_calls(record)):
+                transcript.runs_auto = True
             timestamp = self._iso(record.get("time"))
             event_type = record.get("type")
             if event_type == "agent.message.appended":
@@ -93,10 +98,35 @@ class KimiAdapter:
         except (OSError, json.JSONDecodeError):
             return {}
 
-    def _is_worker(self, path: Path, state: dict) -> bool:
+    def worker_session_status(self, path: Path, state: dict | None = None) -> bool | None:
+        prompt = first_user_prompt(path, self._user_text)
+        if is_worker_prompt(prompt) or file_runs_auto(path, self._tool_calls):
+            return True
+        if prompt:
+            return False
+        state = self._state(path) if state is None else state
         if any(is_worker_prompt(str(state.get(key) or "")) for key in ("title", "lastPrompt")):
             return True
-        return is_worker_prompt(first_user_prompt(path, self._user_text))
+        return None
+
+    @staticmethod
+    def _tool_calls(record: dict):
+        event_type = record.get("type")
+        if event_type == "context.append_loop_event":
+            call = record.get("event") or {}
+            if call.get("type") == "tool.call":
+                yield call.get("name", ""), call.get("arguments", call.get("argsRaw", call.get("args", "")))
+            return
+        if event_type == "agent.message.appended":
+            message = (record.get("message") or {}).get("message") or {}
+        elif event_type == "context.append_message":
+            message = record.get("message") or {}
+        else:
+            return
+        if message.get("role") == "assistant":
+            for call in message.get("toolCalls") or []:
+                if isinstance(call, dict):
+                    yield call.get("name", ""), call.get("arguments", call.get("argsRaw", call.get("args", "")))
 
     @staticmethod
     def _user_text(record: dict) -> str:
@@ -111,7 +141,7 @@ class KimiAdapter:
             return ""
         if message.get("role") != "user" or origin.get("kind", "user") != "user":
             return ""
-        return content_text(message.get("content"))
+        return strip_context_wrappers(content_text(message.get("content")))
 
     @staticmethod
     def _iso(value) -> str:
@@ -128,6 +158,8 @@ class KimiAdapter:
         if role == "user" and origin.get("kind", "user") != "user":
             return
         text = content_text(message.get("content"))
+        if role == "user":
+            text = strip_context_wrappers(text)
         if text.strip():
             transcript.turns.append(Turn(
                 "tool_output" if role == "tool" else role,
