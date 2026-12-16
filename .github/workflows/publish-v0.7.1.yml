@@ -1,0 +1,58 @@
+name: Publish v0.7.1 (one-off)
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-v0.7.1.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'chaocai2001/super-rsi'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.7.1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify the tagged source and run tests
+        run: |
+          test "$(git rev-parse HEAD)" = 585faef223a61ea29a320eb7ffa1007ac1b2babd
+          test "$(git rev-parse 'v0.7.1^{commit}')" = "$(git rev-parse HEAD)"
+          python -m pip install build -e .
+          test "$(super-rsi --version)" = 0.7.1
+          python -m unittest discover -s tests -q
+          bash -n install.sh
+      - name: Build the wheel and verify a clean installation
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          python -m build --wheel --outdir dist
+          wheel=dist/super_rsi-0.7.1-py3-none-any.whl
+          python -m venv "$RUNNER_TEMP/release-env"
+          "$RUNNER_TEMP/release-env/bin/pip" install --no-index "$wheel"
+          test "$("$RUNNER_TEMP/release-env/bin/super-rsi" --version)" = 0.7.1
+          export KIMI_CODE_HOME="$RUNNER_TEMP/verify-kimi"
+          "$RUNNER_TEMP/release-env/bin/super-rsi" --home "$RUNNER_TEMP/verify-state" setup --harness kimi
+          cmp skills/super-rsi/SKILL.md "$KIMI_CODE_HOME/skills/super-rsi/SKILL.md"
+          (cd dist && shasum -a 256 super_rsi-0.7.1-py3-none-any.whl > SHA256SUMS)
+          python - <<'PY'
+          from pathlib import Path
+          notes = Path('CHANGELOG.md').read_text().split('## [0.7.1] - 2026-12-16\n', 1)[1].split('\n## [', 1)[0]
+          Path('release-notes.md').write_text(notes.strip() + '\n')
+          PY
+      - name: Publish Super-RSI 0.7.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.7.1 --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title 'Super-RSI 0.7.1' --notes-file release-notes.md \
+            dist/super_rsi-0.7.1-py3-none-any.whl dist/SHA256SUMS
