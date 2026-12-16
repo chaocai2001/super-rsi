@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from super_rsi.automation import next_actions
 from super_rsi.engine import LearningEngine
 from super_rsi.schema import EvidenceError, ValidationError
 from super_rsi.skills import SkillManager, copy_package, package_hash
@@ -80,6 +81,39 @@ class SkillManagerTest(unittest.TestCase):
         target.write_text("later user edit", encoding="utf-8")
         with self.assertRaisesRegex(EvidenceError, "later changes"):
             self.manager.rollback(published["revision_id"], "reviewer")
+
+    def test_locked_skill_refuses_both_removal_and_restore(self) -> None:
+        published = self.manager.publish(self.propose()["revision_id"], "reviewer")
+        name = published["skill_name"]
+        for version in range(2):
+            if version:
+                candidate = self.propose("Changed", published["after_hash"])
+                published = self.manager.publish(candidate["revision_id"], "reviewer")
+            self.manager.set_protection(name, locked=True)
+            with self.assertRaisesRegex(EvidenceError, "locked"):
+                self.manager.rollback(published["revision_id"], "reviewer")
+            self.assertEqual(package_hash(self.manager.skills / name), published["after_hash"])
+            self.assertEqual(len(self.manager.store.list_revisions()), version + 1)
+            self.manager.set_protection(name, locked=False)
+
+    def test_next_recomputes_evaluation_before_recommending_approval(self) -> None:
+        candidate = self.propose()
+        for status, comparison in [("unknown", "UNVERIFIABLE"), ("failed", "REGRESSION"), ("passed", "NO_CHANGE")]:
+            report = {
+                "eval_report_id": status, "revision_id": candidate["revision_id"], "comparison": "IMPROVED",
+                "cases": [{"baseline": {"status": "passed"}, "candidate": {"status": status}}],
+                "created_at": candidate["created_at"], "candidate_hash": candidate["candidate_hash"],
+            }
+            self.engine.store.save_eval_report(report)
+            self.manager.attach_evaluation(candidate["revision_id"], status)
+            result = next_actions(self.engine, self.manager)
+            action, = result["actions"]
+            self.assertEqual(result["pending_approvals"], int(status == "passed"))
+            if status == "passed":
+                self.assertIn(" approve ", action["command"])
+            else:
+                self.assertIn(" evaluate ", action["command"])
+                self.assertIn(comparison, action["reason"])
 
     def publish_with_new_lesson(self, base_hash: str, body: str = "Updated procedure") -> dict:
         lesson = {**self.lesson, "lesson_id": "second-lesson", "statement": "Check the configured tests"}

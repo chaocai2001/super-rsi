@@ -67,6 +67,15 @@ class TruncatedLogError(ValueError):
     """A saved byte offset no longer fits the source log."""
 
 
+class LogReadError(ValueError):
+    def __init__(self, path: Path, error: Exception):
+        super().__init__(f"cannot read log {path}: {error}")
+        self.path = path
+
+    def as_dict(self) -> dict:
+        return {"stage": "sync", "source_file": str(self.path), "error": str(self)}
+
+
 def read_complete_chunk(path: Path, offset: int) -> tuple[bytes, int]:
     size = path.stat().st_size
     if offset > size:

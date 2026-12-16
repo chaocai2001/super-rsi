@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
-from .adapters.base import is_worker_prompt, transcript_prompt, transcript_runs_auto
+from .adapters.base import LogReadError, is_worker_prompt, transcript_prompt, transcript_runs_auto
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
@@ -303,15 +303,15 @@ def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
                 "reason": f"{candidate['skill_name']} 候选引用未验证或已停用规则，不能批准；需在替代规则 stable 后重建候选",
             })
             continue
-        ready_candidates.append(candidate)
-        needs_eval = any(path.startswith("scripts/") for path in candidate.get("files", {})) and not candidate.get("eval_report_id")
-        actions.append({
-            "command": (
-                f"super-rsi evaluate {candidate['revision_id']} --source kimi --data @cases.json --allow-execution"
-                if needs_eval else f"super-rsi approve {candidate['revision_id']}"
-            ),
-            "reason": f"{candidate['skill_name']} 等待评测" if needs_eval else f"{candidate['skill_name']} 等待人工批准",
-        })
+        blocker = manager.evaluation_blocker(candidate)
+        if blocker:
+            command = f"super-rsi evaluate {candidate['revision_id']} --source kimi --data @cases.json --allow-execution"
+            reason = "等待评测" if blocker == "missing" else f"评测未通过（{blocker}），需要重新评测"
+        else:
+            ready_candidates.append(candidate)
+            command = f"super-rsi approve {candidate['revision_id']}"
+            reason = "等待人工批准"
+        actions.append({"command": command, "reason": f"{candidate['skill_name']} {reason}"})
     skill_attention = manager.invalid_skill_attention()
     for item in skill_attention:
         command = (
@@ -636,9 +636,14 @@ def _run_auto(
         for name, adapter in adapters.items():
             ingest = HarnessIngest(engine.store)
             synced = ingest.sync(adapter, workspace, idle_seconds, session_id)
-            pending, backoff, skipped = _select_pending_reviews(
-                engine.store, name, session_id, idle_seconds, max_reviews, adapter, workspace,
-            )
+            try:
+                pending, backoff, skipped = _select_pending_reviews(
+                    engine.store, name, session_id, idle_seconds, max_reviews, adapter, workspace,
+                )
+            except LogReadError as error:
+                if error.as_dict() not in ingest.errors:
+                    ingest.errors.append(error.as_dict())
+                pending, backoff, skipped = [], 0, []
             primary = review_adapter or adapter
             reviews, errors = ([], []) if dry_run else _review_pending(
                 engine, pending, primary, fallbacks, timeout, reviewer, stop_invalid_skills,

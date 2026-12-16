@@ -105,6 +105,73 @@ class TranscriptApplicationTimeTest(unittest.TestCase):
         self.engine.apply_review(self.review(evidence_turn=3), "event")
         self.assertEqual(self.engine.store.get_lesson(self.lesson["lesson_id"])["status"], "stable")
 
+    def test_multiple_tasks_commit_both_outcomes_in_one_review(self):
+        with mock.patch("super_rsi.engine.utc_now", return_value="2026-01-02T10:02:00.000000Z"):
+            self.engine.recall("tests", task_id="third", session_id="second", harness="codex")
+        event = self.event([("tool_output", "2026-01-02T10:01:00Z"), ("tool_output", "2026-01-02T10:03:00Z")])
+        first, last = self.engine.recalls_for_event(event)
+        review = self.review(evidence_turn=1, recall_id=first["usage_id"])
+        review["applications"].append({
+            **review["applications"][0], "result": "harmed", "task_id": "third", "evidence_turn": 2,
+        })
+        with self.assertRaises(EvidenceError):
+            self.engine.apply_review(review, "event")
+        self.assertFalse(self.engine.store.usage_for_review("event"))
+        review["applications"][1]["recall_id"] = last["usage_id"]
+        result = self.engine.apply_review(review, "event")
+        self.assertEqual({(a["task_id"], a["result"]) for a in result["applications"]},
+                         {("second", "helped"), ("third", "harmed")})
+        self.assertEqual(self.engine.store.get_lesson(self.lesson["lesson_id"])["status"], "quarantined")
+        self.assertTrue(self.engine.apply_review(review, "event")["already_applied"])
+
+    def test_recalls_require_original_harness_and_task_project(self):
+        for harness, project in [("claude", "default"), ("codex", "elsewhere")]:
+            with mock.patch("super_rsi.engine.utc_now", return_value="2026-01-02T10:01:00.000000Z"):
+                self.engine.recall("tests", task_id="second", session_id="second", harness=harness,
+                                   project=project, include_other_projects=True)
+        event = self.event([("tool_output", "2026-01-02T10:02:00Z")])
+        original, *others = self.engine.store.usage_for_session("second", recalled_only=True)
+        self.assertEqual(self.engine.recalls_for_event(event), [original])
+        for other in others:
+            with self.assertRaises(EvidenceError):
+                self.engine.apply_review(self.review(recall_id=other["usage_id"]), "event")
+        self.engine.apply_review(self.review(recall_id=original["usage_id"]), "event")
+
+    def test_observed_requires_timestamped_matching_external_turn(self):
+        event = self.event([("user", "2026-01-02T10:01:00Z"), ("tool_output", "2026-01-02T10:02:00Z"),
+                            ("tool_output", ""), ("tool_output", "2026-01-03T00:00:00Z")])
+        for source, index, expected in [
+            ("test", 1, "unknown"), ("user", 2, "unknown"), ("test", 3, "unknown"),
+            ("tool", 4, "unknown"), ("test", 9, "unknown"), ("user", True, "unknown"),
+            ("test", None, "unknown"), ("test", 2, "test"), ("user", 1, "user"),
+        ]:
+            with self.subTest(source=source, index=index):
+                key = f"{source}-{index}"
+                self.engine.store.save_transcript({**event, "event_id": key,
+                    "payload": {**event["payload"], "source_file": key}})
+                candidate = {"statement": f"Check {key}", "scope": {"when": "tests"},
+                             "outcome_source": source, "observation_summary": "test result"}
+                if index is not None:
+                    candidate["evidence_turn"] = index
+                self.engine.apply_review({"task_id": "second", "session_id": "second", "lesson": candidate}, key)
+                self.assertEqual(self.engine.store.usage_for_review(key)[0]["outcome_source"], expected)
+
+    def test_user_question_cannot_supply_test_support_for_promotion(self):
+        self.event([("user", "2026-01-02T10:01:00Z")])
+        result = self.engine.apply_review({
+            "task_id": "second", "session_id": "second",
+            "lesson": {"statement": "Verify collection", "scope": {"when": "collection"},
+                       "outcome_source": "test", "observation_summary": "passed", "evidence_turn": 1},
+        }, "event")
+        key = result["lesson"]["lesson_id"]
+        self.engine.recall("collection", task_id="another", session_id="another")
+        self.engine.apply_review({
+            "task_id": "another", "session_id": "another",
+            "applications": [{"lesson_id": key, "result": "helped", "outcome_source": "test",
+                              "observation_summary": "4 passed"}],
+        })
+        self.assertEqual(self.engine.store.get_lesson(key)["status"], "provisional")
+
 
 if __name__ == "__main__":
     unittest.main()

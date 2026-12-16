@@ -152,7 +152,7 @@ class RepairAutomationTest(unittest.TestCase):
             "lesson": {"statement": "Always run tests", "scope": {"when": "testing"},
                        "outcome_source": "test", "observation_summary": "1 passed"},
         }, project=str(self.root))["lesson"]
-        self.engine.recall("run tests", project=str(self.root), task_id="b", session_id="b")
+        self.engine.recall("run tests", project=str(self.root), task_id="b", session_id="b", harness="codex")
         logs = self.root / "logs"
         logs.mkdir()
         (logs / "b.jsonl").write_text("\n".join(json.dumps(record) for record in [

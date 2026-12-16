@@ -45,18 +45,18 @@ def build_review_prompt(transcript: Transcript, recalls: list[dict] | None = Non
 Extract reusable lessons and evaluate their actual reuse from the task's external results.
 Return ONLY one JSON object with this shape:
 {{
-  "task_id": "matching recall task_id, or a stable task identifier",
+  "task_id": "task identifier for the new lesson, or the primary task",
   "session_id": "{transcript.session_id}",
-  "applications": [{{"lesson_id": "recalled lesson id", "recall_id": "supplied usage_id", "evidence_turn": 1, "result": "helped|harmed|no_effect|unknown", "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting this assessment"}}],
+  "applications": [{{"task_id": "matching recall task_id", "lesson_id": "recalled lesson id", "recall_id": "supplied usage_id", "evidence_turn": 1, "result": "helped|harmed|no_effect|unknown", "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting this assessment"}}],
   "lesson": null
 }}
 When a durable reusable lesson exists, replace lesson with:
-{{"statement": "rule and why", "scope": {{"when": "applicability", "not_when": "limits"}}, "required_capabilities": [], "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting the rule"}}
+{{"statement": "rule and why", "scope": {{"when": "applicability", "not_when": "limits"}}, "required_capabilities": [], "evidence_turn": 1, "outcome_source": "tool|test|user|self_assessment|unknown", "observation_summary": "concrete result supporting the rule"}}
 Attach evidence directly to each lesson or application. Do not return observations or observation indices.
 Distinguish external tool/test/user results from self-assessment; do not present self-assessment as external support.
 Do not create a lesson from a one-off narrative. Explain the mechanism in the rule only when the transcript supports it.
-Only link applications to lesson IDs present in the supplied recalls. Set recall_id to the matching usage_id, and task_id to its task_id.
-Set evidence_turn to the numbered transcript turn containing the outcome. It must have a known timestamp at or after recalled_at. For tool or test outcomes cite TOOL OUT, for user feedback cite USER, and for self-assessment cite ASSISTANT. Omit applications with no such evidence.
+Include outcomes for every task in the transcript. Each application must use its own supplied recall's task_id, lesson_id and usage_id (as recall_id). Different tasks can have different outcomes for the same lesson.
+For both the lesson and applications, set evidence_turn to the numbered, timestamped turn containing the outcome. For tool or test outcomes cite TOOL OUT, for user feedback cite USER, and for self-assessment cite ASSISTANT. Use unknown for a lesson without such evidence. Applications also require a timestamp at or after the matching recalled_at. Omit applications with no such evidence.
 If there is no clear evidence of reuse, return an empty applications list. Prefer the narrowest defensible scope and report counterexamples as harmed.
 Do not write files, advance cursors, mark lessons stable, or publish skills.
 

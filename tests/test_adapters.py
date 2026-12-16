@@ -4,7 +4,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -160,6 +160,49 @@ class KimiAdapterTest(unittest.TestCase):
 
 
 class CodexAdapterTest(unittest.TestCase):
+    def test_log_identity_is_absolute_across_invocations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = Store(root / "store")
+            for session in ("a", "b"):
+                folder = root / session
+                path = folder / "logs" / "session.jsonl"
+                write_jsonl(path, [
+                    {"type": "session_meta", "payload": {"id": session, "cwd": str(folder)}},
+                    {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "task"}},
+                ])
+                with chdir(folder):
+                    event, = HarnessIngest(store).sync(CodexAdapter(Path("logs")))
+                self.assertEqual(event["payload"]["source_file"], str(path))
+                self.assertEqual(HarnessIngest(store).sync(CodexAdapter(path.parent)), [])
+                link = folder / "alias"
+                link.symlink_to(path.parent)
+                self.assertEqual(HarnessIngest(store).sync(CodexAdapter(link)), [])
+            self.assertEqual(store.transcript_count(), 2)
+
+    def test_legacy_relative_cursor_preserves_review_and_only_syncs_tail(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            store = Store(Path(directory) / "store")
+            path = Path("logs/session.jsonl")
+            write_jsonl(path, [
+                {"type": "session_meta", "payload": {"id": "s", "cwd": "/project"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "task"}},
+            ])
+            adapter = CodexAdapter(path.resolve().parent)
+            transcript, offset = adapter.parse_file(path)
+            store.save_transcript({"event_id": "legacy", "source": "codex", "start_offset": 0,
+                                   "end_offset": offset, "payload": transcript.as_dict(), "created_at": "old"})
+            store.mark_reviewed("legacy", "reviewed")
+            with path.open("a") as stream:
+                stream.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "function_call_output", "output": "passed"}}) + "\n")
+            event, = HarnessIngest(store).sync(adapter)
+            self.assertEqual(event["start_offset"], offset)
+            self.assertEqual([t["text"] for t in event["payload"]["turns"]], ["passed"])
+            self.assertEqual(store.get_transcript("legacy")["reviewed_at"], "reviewed")
+            self.assertEqual(len(store.transcripts_for_file(str(path.resolve()))), 2)
+            self.assertEqual(HarnessIngest(store).sync(CodexAdapter(path.parent)), [])
+
     def test_large_metadata_keeps_session_and_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -211,8 +254,8 @@ class CodexAdapterTest(unittest.TestCase):
             adapter = CodexAdapter(logs)
             store = Store(home)
             HarnessIngest(store).sync(adapter)
-            saved_cursor = store.cursor(str(broken))
-            history = store.transcripts_for_file(str(broken))
+            saved_cursor = store.cursor(str(broken.resolve()))
+            history = store.transcripts_for_file(str(broken.resolve()))
             write_jsonl(broken, original[:1])
             write_jsonl(healthy, [message("another task")])
             for expected_syncs in (1, 0):
@@ -226,13 +269,13 @@ class CodexAdapterTest(unittest.TestCase):
                 with redirect_stdout(output):
                     print_human("auto", result)
                 self.assertIn(str(broken), output.getvalue())
-                self.assertEqual(store.cursor(str(healthy)), healthy.stat().st_size)
-                self.assertEqual(store.cursor(str(broken)), saved_cursor)
-                self.assertEqual(store.transcripts_for_file(str(broken)), history)
+                self.assertEqual(store.cursor(str(healthy.resolve())), healthy.stat().st_size)
+                self.assertEqual(store.cursor(str(broken.resolve())), saved_cursor)
+                self.assertEqual(store.transcripts_for_file(str(broken.resolve())), history)
             write_jsonl(broken, [*original, message("later outcome")])
             result = run_auto(home, {"codex": adapter}, None, idle_seconds=0, max_reviews=0)
             self.assertEqual(result["status"], "ok")
-            deltas = store.transcripts_for_file(str(broken))
+            deltas = store.transcripts_for_file(str(broken.resolve()))
             self.assertEqual(len(deltas), 2)
             self.assertEqual([turn["text"] for turn in deltas[1]["payload"]["turns"]], ["later outcome"])
 
@@ -401,13 +444,13 @@ class CodexAdapterTest(unittest.TestCase):
             ingest = HarnessIngest(store)
             events = ingest.sync(adapter)
             self.assertEqual(len(events), 1)
-            self.assertEqual(store.cursor(str(path)), path.stat().st_size)
+            self.assertEqual(store.cursor(str(path.resolve())), path.stat().st_size)
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps({
                     "type": "response_item", "timestamp": "2026-12-06T10:00:00Z",
                     "payload": {"type": "function_call_output", "output": "12 passed"},
                 }) + "\n")
-            second, end = adapter.parse_file(path, store.cursor(str(path)))
+            second, end = adapter.parse_file(path, store.cursor(str(path.resolve())))
             self.assertEqual(second.turns[0].text, "12 passed")
             self.assertEqual(second.session_id, "session-b")
             self.assertEqual(end, path.stat().st_size)

@@ -228,6 +228,9 @@ class LearningEngineTest(unittest.TestCase):
         lesson = self.lesson(project="project-a", capabilities=["test"])
         self.assertEqual(self.engine.recall("test", capabilities=[], project="project-a"), [])
         self.assertEqual(self.engine.recall("test", capabilities=["test"], project="project-b"), [])
+        self.assertEqual(self.engine.recall("test", capabilities=["test"]), [])
+        self.assertEqual(self.engine.recall("test", capabilities=["test"], project=None), [])
+        self.assertEqual(len(self.engine.recall("test", capabilities=["test"], include_other_projects=True)), 1)
         self.assertEqual(len(self.engine.recall(
             "test", capabilities=["test"], project="project-b", include_other_projects=True,
         )), 1)
@@ -457,9 +460,11 @@ class LearningEngineTest(unittest.TestCase):
                 },
             })
         save_event("a")
-        first = self.engine.apply_review(self.candidate_review("a"), "source-a")
+        review = self.candidate_review("a")
+        review["lesson"]["evidence_turn"] = 1
+        first = self.engine.apply_review(review, "source-a")
         lesson = first["lesson"]
-        self.engine.recall("test collection", task_id="b", session_id="b", project="project-a")
+        self.engine.recall("test collection", task_id="b", session_id="b", project="project-a", harness="codex")
         save_event("b")
         second = self.engine.apply_review({
             "task_id": "b", "session_id": "b", "lesson": None,
@@ -735,7 +740,7 @@ class LearningEngineTest(unittest.TestCase):
                     "task_id": "b", "session_id": "b", "applications": [{
                         "lesson_id": old["lesson_id"], "result": "helped", "outcome_source": "test", "observation_summary": "passed",
                     }],
-                })
+                }, harness="codex")
         self.assertEqual(self.engine.store.get_lesson(old["lesson_id"])["status"], "archived")
 
     def test_replacement_lineage_cycle_is_rejected(self) -> None:

@@ -10,6 +10,7 @@ from unittest import mock
 
 from super_rsi.adapters.claude import ClaudeAdapter
 from super_rsi.adapters.opencode import OpenCodeAdapter
+from super_rsi.automation import run_auto
 from super_rsi.ingest import HarnessIngest
 from super_rsi.store import Store
 
@@ -105,6 +106,36 @@ class ClaudeAdapterTest(unittest.TestCase):
 
 
 class OpenCodeAdapterTest(unittest.TestCase):
+    def test_unreadable_database_reports_error_without_replaying_json_or_blocking_claude(self):
+        self.db.write_bytes(b"invalid database")
+        self.json_session("s", "u", "stale copy")
+        claude = ClaudeAdapter(self.root / "claude")
+        write_jsonl(claude.projects_dir / "project" / "a.jsonl", [
+            {"type": "user", "message": {"role": "user", "content": "task"}},
+        ])
+        result = run_auto(self.root / "home", {"opencode": self.adapter, "claude": claude},
+                          None, idle_seconds=0, max_reviews=0)
+        self.assertEqual(result["status"], "degraded")
+        first, second = result["sources"]
+        self.assertEqual(first["synced"], 0)
+        self.assertEqual(first["errors"][0]["stage"], "sync")
+        self.assertIn("opencode.db", first["errors"][0]["error"])
+        self.assertEqual(second["synced"], 1)
+
+    def test_sqlite_snapshot_read_failure_does_not_advance_cursor(self):
+        self.create_current_schema()
+        self.add_session("s")
+        self.add_message("s", "u", "user", 1, 1200, [{"type": "text", "text": "test"}])
+        logs = self.adapter.find_log_files()
+        ingest = HarnessIngest(Store(self.root / "home"))
+        with mock.patch.object(self.adapter, "find_log_files", return_value=logs), mock.patch(
+            "super_rsi.adapters.opencode._db_entries", side_effect=sqlite3.OperationalError("read failure")
+        ):
+            self.assertEqual(ingest.sync(self.adapter), [])
+            self.assertIn("read failure", ingest.errors[0]["error"])
+            self.assertEqual(ingest.store.cursor(logs[0].key), 0)
+        self.assertEqual(len(ingest.sync(self.adapter)), 1)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)

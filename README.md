@@ -2,9 +2,9 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-当前版本：**0.7.1**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.1)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.7.2**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.2)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-0.7.1 统一评审与修订的失败处理：每个 harness 最多尝试三次，按 5/15 分钟递增退避后切换；零退出码的结构化错误也会进入重试，不再设置失败冷却。旧数据库和历史记录继续沿用，无需迁移。
+0.7.2 修复多任务反馈漏记和外部证据误判，统一项目召回范围，并改进日志去重、OpenCode 错误报告及 Skill 发布恢复。现有 0.7.x 数据库无需迁移。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -66,6 +66,8 @@ flowchart TD
 
 日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子、OpenCode `session.idle` 插件和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，下一轮直接重试，不设置冷却期。
 
+同步按解析后的绝对路径记录游标。旧 JSONL 路径能定位到同一文件、来源、会话和工作区时，沿用已有进度和评审记录。OpenCode 数据库读取失败时，`auto` 报告路径和错误并返回 `degraded`，其余来源继续处理。
+
 内部评审、修订会话使用 `super-rsi review` 前缀；创建专门用于学习调度的会话时，其第一条任务消息应以 `super-rsi learning` 加空白开头。收集会去除开头的上下文包装并保留同一消息中后接的任务正文，尚未写出完整任务消息的日志暂缓处理；旧积压在评审前也会复查，内部片段标记为已处理并在 `skipped` 中报告，不生成 Lesson 或 UsageRecord。原始日志存在时以完整会话的首条任务消息为准；日志缺失时按偏移顺序查找数据库已保存的首条任务，避免误判后续增量片段。
 
 即使首条消息没有专用前缀，会话中实际通过终端工具调用 `super-rsi auto` 也会使整个会话退出学习，包括此前尚未评审的片段。检测覆盖直接命令、绝对路径、Python 模块入口及 Codex 的 JavaScript 终端包装调用；用户或助手讨论命令、打印示例、工具输出中的命令文本都不会触发排除。日志片段在工具参数被截断前保存 `runs_auto` 标记，日志缺失时结合所有已保存片段复查。无法静态识别的动态调用仍应使用专用学习会话前缀。
@@ -102,6 +104,8 @@ stable 必须同时满足：
 3. 没有未解决的外部 `harmed` 反例。
 
 同一 session 的多个日志片段只算一次支持；私有规则在其他项目中的 `observed` 不参与稳定化。模型自评与未知结果可以记录，但不能支撑 stable；LLM 对摘要和因果关系的判断仍可能出错，字段校验不等于独立验证其真实性。
+
+日志评审中新 Lesson 的外部 `observed` 必须用 `lesson.evidence_turn` 引用具体消息（从 1 开始）。`tool/test` 引用工具输出，`user` 引用用户消息。消息需有内容，时间带时区且不晚于日志收集。无有效引用的外部观察按 `unknown` 保存，历史记录不回写。
 
 “持续无用”指最近三个独立 session 的外部结果连续为 `no_effect`，且窗口内没有 `helped`。**修订成功会创建新 Lesson，旧版归档。** 新版通过 `replaces_lesson_id` 关联旧版，从 provisional 重新验证；旧反例和证据完整保留，也不会转移给新版。隔离、归档不会因后来的 helped 自动恢复。详见[隔离、自动修订与归档](#隔离自动修订与归档)。
 
@@ -250,7 +254,9 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 提供 `task-id/session-id/harness` 时，系统为最终返回的每条经验写一条 `result=recalled` 的 UsageRecord。一次多查询调用对同一规则只记录一次；没有匹配规则时不写使用记录。省略任务上下文时，`recall` 是纯查询，不写数据。后续评审会验证同 task/session 的实际召回记录，再复制召回时间并追加复用结果。
 
-默认只召回当前 project 和人工公开的 user 级经验。跨项目召回必须显式添加 `--include-other-projects`。
+默认只召回当前 project 和人工公开的 user 级经验。Python 和 CLI 省略项目时均使用 `default`。跨项目召回需要显式指定 `--include-other-projects` 或 `include_other_projects=True`。
+
+同一日志包含多个任务时，每个 `applications[]` 可分别指定 `task_id` 和 `recall_id`，整批反馈一起提交。旧的单任务评审可沿用顶层 `task_id`。评审匹配召回发生时的项目、Harness、会话和任务，即使显式跨项目复用了别处的规则，也只接受本次召回所在项目的结果。
 
 声明性事实、偏好和项目约定由各自的记忆系统负责。例如 [super-memory](https://github.com/chaocai2001/super-memory) 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
 
@@ -317,6 +323,8 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 发布和回滚会先保存并同步快照，再提交操作意图，最后替换文件并提交元数据。真实写操作会在文件锁内恢复未完成的操作；遇到未知的人工修改时拒绝覆盖。
 
+锁定的 Skill 无法发布或回滚。普通发布在安装前和中断恢复时复核规则是否仍为 stable，失效时撤销该次发布。`next` 和 `approve` 共用评测判定。评测结果为 `REGRESSION` 或 `UNVERIFIABLE` 时，`next` 提示重新评测，候选不计入待批准数量。
+
 人工改写并脱敏 stable Lesson 后，可公开为 user 级副本：
 
 ```bash
@@ -328,7 +336,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 ## 数据格式
 
-0.7.1 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+0.7.2 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
 未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 

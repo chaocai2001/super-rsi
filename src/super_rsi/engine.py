@@ -108,6 +108,26 @@ def _instant(value: Any) -> datetime | None:
     return instant if instant.tzinfo is not None else None
 
 
+EVIDENCE_ROLES = {
+    "tool": "tool_output", "test": "tool_output", "user": "user", "self_assessment": "assistant",
+}
+
+
+def _has_observed_evidence(candidate: dict, event: dict) -> bool:
+    index = candidate.get("evidence_turn")
+    turns = event["payload"].get("turns", [])
+    if type(index) is not int or not 1 <= index <= len(turns):
+        return False
+    turn = turns[index - 1]
+    observed = _instant(turn.get("timestamp"))
+    collected = _instant(event.get("created_at"))
+    return (
+        turn["role"] == EVIDENCE_ROLES[candidate["outcome_source"]]
+        and bool(turn["text"].strip())
+        and observed is not None and collected is not None and observed <= collected
+    )
+
+
 def _prospective_recalls(recalls: list[dict], event: dict, application: dict | None = None) -> list[dict]:
     """Match the time of the evidence in this log, even if review happens much later."""
     collected = _instant(event.get("created_at"))
@@ -120,10 +140,7 @@ def _prospective_recalls(recalls: list[dict], event: dict, application: dict | N
             if type(index) is not int or not 1 <= index <= len(turns):
                 raise EvidenceError("evidence_turn must identify a turn in the transcript")
             turns = [turns[index - 1]]
-        role = {
-            "tool": "tool_output", "test": "tool_output",
-            "user": "user", "self_assessment": "assistant",
-        }.get(application["outcome_source"])
+        role = EVIDENCE_ROLES.get(application["outcome_source"])
         if role:
             turns = [turn for turn in turns if turn["role"] == role]
     times = [_instant(turn.get("timestamp")) for turn in turns]
@@ -221,8 +238,16 @@ class LearningEngine:
             self._commit_review(context, candidate, applications)
         return self._review_result(context["review_id"])
 
+    def _task_recalls(self, session_id: str, harness: str, project: str) -> list[dict]:
+        # Match where the recall happened, including explicitly shared lessons.
+        return [
+            item for item in self.store.usage_for_session(session_id, recalled_only=True)
+            if item["harness"] == harness and item["project"] == project
+        ]
+
     def recalls_for_event(self, event: dict) -> list[dict]:
-        recalls = self.store.usage_for_session(event["payload"]["session_id"], recalled_only=True)
+        payload = event["payload"]
+        recalls = self._task_recalls(payload["session_id"], payload["source"], payload.get("cwd") or "default")
         return _prospective_recalls(recalls, event)
 
     def _prepare_review(
@@ -238,7 +263,7 @@ class LearningEngine:
             if payload.get("session_id") and review["session_id"] != payload["session_id"]:
                 raise EvidenceError("worker session_id does not match the transcript")
             harness = payload.get("source", harness)
-            project = payload.get("cwd") or project
+            project = payload.get("cwd") or "default"
         now = utc_now()
         context = {
             "task_id": review["task_id"], "session_id": review["session_id"],
@@ -248,7 +273,7 @@ class LearningEngine:
         review_applications = review.get("applications", [])
         if not isinstance(review_applications, list):
             raise ValidationError("applications must be a list")
-        recalls = self.store.usage_for_session(review["session_id"], recalled_only=True)
+        recalls = self._task_recalls(review["session_id"], harness, project)
         applications = []
         applied_recalls = set()
         for application in review_applications:
@@ -265,13 +290,17 @@ class LearningEngine:
             lesson = self.store.get_lesson(application["lesson_id"])
             validate_usage_outcome(application)
             eligible = _prospective_recalls(recalls, event, application) if event is not None else recalls
-            recall = self._matching_recall(eligible, application, context)
+            task_id = application.get("task_id", context["task_id"])
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValidationError("application task_id must be a non-empty string")
+            task_context = {**context, "task_id": task_id}
+            recall = self._matching_recall(eligible, application, task_context)
             self._validate_disabled_recall(lesson, recall)
             if recall["usage_id"] in applied_recalls:
                 raise ValidationError("each recalled usage may have only one result per review")
             applied_recalls.add(recall["usage_id"])
             applications.append({
-                **context, "lesson_id": lesson["lesson_id"], "result": application["result"],
+                **task_context, "lesson_id": lesson["lesson_id"], "result": application["result"],
                 "recall_id": recall["usage_id"], "recalled_at": recall["recalled_at"], "query": recall["query"],
                 "outcome_source": application["outcome_source"],
                 "observation_summary": application["observation_summary"],
@@ -289,6 +318,11 @@ class LearningEngine:
             if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
                 raise ValidationError("required_capabilities must be a list of strings")
             validate_usage_outcome(candidate, required=False)
+            if (
+                event is not None and candidate.get("outcome_source") in EXTERNAL_SOURCES
+                and not _has_observed_evidence(candidate, event)
+            ):
+                candidate = {**candidate, "outcome_source": "unknown"}
             validate_lesson({
                 **candidate, "lesson_id": lesson_fingerprint(candidate["statement"], candidate["scope"], project=project),
                 "status": "provisional", "created_at": now,

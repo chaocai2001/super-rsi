@@ -236,6 +236,25 @@ class Store:
             row = self._one(connection, "SELECT offset FROM cursors WHERE source_file = ?", (source_file,))
         return int(row["offset"]) if row else 0
 
+    def file_cursor_paths(self) -> list[str]:
+        with self.read() as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT source_file FROM cursors WHERE source_file LIKE '%.jsonl'"
+            )]
+
+    def move_file_history(self, previous: str, current: str) -> None:
+        """Keep event IDs and review references intact when normalizing an old log path."""
+        with self.transaction() as connection:
+            if self.cursor(current):
+                return
+            for event in self.transcripts_for_file(previous):
+                payload = {**event["payload"], "source_file": current}
+                connection.execute(
+                    "UPDATE transcripts SET source_file = ?, payload = ? WHERE event_id = ?",
+                    (current, canonical_json(payload), event["event_id"]),
+                )
+            connection.execute("UPDATE cursors SET source_file = ? WHERE source_file = ?", (current, previous))
+
     def commit_cursor(self, source_file: str, offset: int, session_id: str) -> None:
         if offset < 0:
             raise ValueError("cursor offset cannot be negative")
@@ -425,9 +444,9 @@ class Store:
     def recall_lessons(self, project: str | None, include_other_projects: bool) -> list[dict[str, Any]]:
         query = "SELECT * FROM lessons WHERE status IN ('provisional', 'stable')"
         parameters: list[Any] = []
-        if project is not None and not include_other_projects:
+        if not include_other_projects:
             query += " AND (privacy_scope = 'user' OR project = ?)"
-            parameters.append(project)
+            parameters.append(project or "default")
         query += " ORDER BY created_at, lesson_id"
         with self.read() as connection:
             rows = connection.execute(query, parameters).fetchall()

@@ -214,14 +214,12 @@ class SkillManager:
             actual = package_hash(target)
             backup = self._publication_backup(revision)
             with self.store.transaction():
-                if revision.get("revision_type") == "rollback":
-                    cancel_backup = backup.with_name(backup.name + ".cancel")
-                    resuming_cancel = cancel_backup.exists()
-                    if resuming_cancel or actual == revision["after_hash"]:
-                        original = self.store.get_revision(revision["rollback_of"])
-                        if resuming_cancel or self._inactive_lesson_ids(self._base_revision_id(original)):
-                            self._restore_cancelled_rollback(revision, target, cancel_backup)
-                            continue
+                cancel_backup = backup.with_name(backup.name + ".cancel")
+                if cancel_backup.exists() or (
+                    actual == revision["after_hash"] and not self._publication_allowed(revision)
+                ):
+                    self._restore_cancelled_publication(revision, target, cancel_backup)
+                    continue
                 if actual == revision["after_hash"]:
                     self._complete_publication(revision)
                 elif actual == revision["base_hash"]:
@@ -233,16 +231,22 @@ class SkillManager:
                     raise EvidenceError(f"unknown package state for {revision['skill_name']}; recovery refused")
             self._cleanup_publication(revision)
 
-    def _restore_cancelled_rollback(self, revision: dict, target: Path, backup: Path) -> None:
+    def _publication_allowed(self, revision: dict) -> bool:
+        if revision.get("revision_type") == "rollback":
+            original = self.store.get_revision(revision["rollback_of"])
+            return not self._inactive_lesson_ids(self._base_revision_id(original))
+        return all(self.store.get_lesson(key)["status"] == "stable" for key in revision["lesson_ids"])
+
+    def _restore_cancelled_publication(self, revision: dict, target: Path, backup: Path) -> None:
         before = self.blobs / revision["revision_id"] / "before"
         if not before.is_dir():
-            raise EvidenceError("rollback snapshot is missing; recovery refused")
+            raise EvidenceError("publication snapshot is missing; recovery refused")
         base = revision["base_hash"]
         rejected = revision["after_hash"]
         if (package_hash(before) if any(before.iterdir()) else None) != base:
-            raise EvidenceError("rollback snapshot has unknown changes; recovery refused")
+            raise EvidenceError("publication snapshot has unknown changes; recovery refused")
         if target.is_symlink() or (target.exists() and not target.is_dir()):
-            raise EvidenceError("unknown package state during rollback recovery")
+            raise EvidenceError("unknown package state during publication recovery")
         actual = package_hash(target)
         staged = backup.with_name(backup.name + ".stage")
         if actual != base:
@@ -256,7 +260,7 @@ class SkillManager:
                     shutil.rmtree(staged)
                 replace_package(before, target, remove_if_empty=base is None, backup=backup, durable=True)
             else:
-                raise EvidenceError("unknown package state during rollback recovery")
+                raise EvidenceError("unknown package state during publication recovery")
         if backup.is_dir() and package_hash(backup) == rejected:
             shutil.rmtree(backup)
         self._cancel_publication(revision)
@@ -466,6 +470,18 @@ class SkillManager:
         self.store.save_revision(revision)
         return revision
 
+    def evaluation_blocker(self, revision: dict) -> str | None:
+        evaluation_id = revision.get("eval_report_id")
+        if not evaluation_id:
+            return "missing" if self._has_scripts(revision) else None
+        try:
+            report = self.store.get_eval_report(evaluation_id)
+            self._validate_evaluation(revision, report, revision["candidate_hash"])
+            comparison = compare_evaluation_cases(report.get("cases", []))
+        except (KeyError, TypeError, EvidenceError) as error:
+            return str(error)
+        return None if comparison in {"IMPROVED", "NO_CHANGE"} else comparison
+
     def _validate_publication(self, revision_id: str, approved_by: str) -> dict:
         if not approved_by.strip():
             raise EvidenceError("an explicit approver is required")
@@ -480,15 +496,11 @@ class SkillManager:
         current_hash = revision_package_hash(self.candidates, revision)
         if not (self.candidates / revision_id).is_dir():
             raise EvidenceError("candidate package is missing; create a new candidate")
-        evaluation_id = revision.get("eval_report_id")
-        if self._has_scripts(revision) and not evaluation_id:
+        blocker = self.evaluation_blocker(revision)
+        if blocker == "missing":
             raise EvidenceError("skill packages containing scripts require an evaluation report")
-        if evaluation_id:
-            report = self.store.get_eval_report(evaluation_id)
-            self._validate_evaluation(revision, report, current_hash)
-            comparison = compare_evaluation_cases(report.get("cases", []))
-            if comparison not in {"IMPROVED", "NO_CHANGE"}:
-                raise EvidenceError(f"evaluation does not allow publication: {comparison}")
+        if blocker:
+            raise EvidenceError(f"evaluation does not allow publication: {blocker}")
         if package_hash(self.skills / revision["skill_name"]) != revision["base_hash"]:
             raise EvidenceError("skill changed after the candidate was created")
         revision.update({
@@ -504,8 +516,13 @@ class SkillManager:
                 revision = self._validate_publication(revision_id, approved_by)
             self._prepare_publication(revision, self.candidates / revision_id)
             self._record_publication_intent(revision)
-            self._install_publication(revision)
-            return self._complete_publication(revision)
+            # Lesson changes use SQLite independently of the package lock.
+            with self.store.transaction():
+                if self._publication_allowed(revision):
+                    self._install_publication(revision)
+                    return self._complete_publication(revision)
+                self._cancel_publication(revision)
+            raise EvidenceError("lesson lost stable status during publication")
 
     def _base_revision_id(self, revision: dict) -> str | None:
         if revision["base_hash"] is None:
@@ -544,6 +561,8 @@ class SkillManager:
                 if original["status"] != "published":
                     raise EvidenceError("only a published revision can be rolled back")
                 current = self.store.registry()["skills"][original["skill_name"]]
+                if current["locked"]:
+                    raise EvidenceError(f"skill is locked: {original['skill_name']}")
                 target = self.skills / original["skill_name"]
                 if current["current_revision"] != revision_id or package_hash(target) != original["after_hash"]:
                     raise EvidenceError("skill has later changes; refusing to roll them back")

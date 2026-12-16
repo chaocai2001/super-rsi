@@ -5,12 +5,12 @@ import os
 import shutil
 import sqlite3
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .base import MAX_MESSAGE_CHARS, MAX_TOOL_CHARS, Transcript, Turn, clip, is_worker_prompt, strip_context_wrappers
+from .base import MAX_MESSAGE_CHARS, MAX_TOOL_CHARS, LogReadError, Transcript, Turn, clip, is_worker_prompt, strip_context_wrappers
 from ..invocations import tool_runs_auto
 from ..util import content_hash
 
@@ -39,7 +39,7 @@ class OpenCodeAdapter:
 
     def __init__(self, data_dir: Path | None = None):
         data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-        self.data_dir = data_dir or data_home / "opencode"
+        self.data_dir = (data_dir or data_home / "opencode").resolve()
         self.db_path = self.data_dir / "opencode.db"
         self.storage_dir = self.data_dir / "storage"
         self._last_parse = {}
@@ -127,11 +127,10 @@ class OpenCodeAdapter:
         key = self._active_key(str(log))
         if key.startswith(DB_KEY_PREFIX):
             db_path, session_id = _split_db_key(key)
-            try:
-                with closing(_connect(db_path)) as conn:
-                    return _db_activities(conn, session_id).get(session_id, 0) / 1000
-            except sqlite3.Error:
+            if not db_path.is_file():
                 return 0
+            with _read_db(db_path) as conn:
+                return _db_activities(conn, session_id).get(session_id, 0) / 1000
         path = Path(key)
         return _json_session_activity(path) / 1000 if path.is_file() else 0
 
@@ -139,22 +138,20 @@ class OpenCodeAdapter:
         key = self._active_key(key)
         if key.startswith(DB_KEY_PREFIX):
             db_path, session_id = _split_db_key(key)
-            try:
-                with closing(_connect(db_path)) as conn:
-                    return bool(_db_sessions(conn, session_id))
-            except sqlite3.Error:
+            if not db_path.is_file():
                 return False
+            with _read_db(db_path) as conn:
+                return bool(_db_sessions(conn, session_id))
         return Path(key).is_file()
 
     def worker_session_status(self, log: OpenCodeLog | str) -> bool | None:
         key = self._active_key(log.key if isinstance(log, OpenCodeLog) else str(log))
         if key.startswith(DB_KEY_PREFIX):
             db_path, session_id = _split_db_key(key)
-            try:
-                with closing(_connect(db_path)) as conn:
-                    return _db_worker_status(conn, session_id)
-            except sqlite3.Error:
+            if not db_path.is_file():
                 return None
+            with _read_db(db_path) as conn:
+                return _db_worker_status(conn, session_id)
         path = Path(key)
         data = _load_json(path)
         if data is None:
@@ -167,12 +164,9 @@ class OpenCodeAdapter:
             return key
         path = Path(key)
         sid = (_load_json(path) or {}).get("id") or path.stem
-        try:
-            with closing(_connect(self.db_path)) as conn:
-                if _db_sessions(conn, sid):
-                    return _db_key(self.db_path, sid)
-        except sqlite3.Error:
-            pass
+        with _read_db(self.db_path) as conn:
+            if _db_sessions(conn, sid):
+                return _db_key(self.db_path, sid)
         return key
 
 
@@ -230,16 +224,21 @@ class _OpenCodeConnection(sqlite3.Connection):
     columns: dict[str, set[str]]
 
 
-def _connect(db_path: Path) -> _OpenCodeConnection:
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, factory=_OpenCodeConnection)
-    conn.execute("BEGIN")
-    conn.columns = {}
-    for table, column in conn.execute(
-        "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table' "
-        "AND m.name IN ('session', 'session_v2', 'message', 'session_message', 'part', 'session_part')"
-    ):
-        conn.columns.setdefault(table, set()).add(column)
-    return conn
+@contextmanager
+def _read_db(db_path: Path):
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, factory=_OpenCodeConnection)) as conn:
+            conn.execute("BEGIN")
+            conn.columns = {}
+            for table, column in conn.execute(
+                "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table' "
+                "AND m.name IN ('session', 'session_v2', 'message', 'session_message', 'part', 'session_part')"
+            ):
+                conn.columns.setdefault(table, set()).add(column)
+            yield conn
+    except sqlite3.Error as error:
+        raise LogReadError(db_path, error) from error
 
 
 def _db_sessions(conn: _OpenCodeConnection, only_id: str | None = None) -> dict[str, dict]:
@@ -469,47 +468,41 @@ def _db_worker_status(conn: _OpenCodeConnection, session_id: str) -> bool | None
 def _find_db_logs(db_path: Path, cwd: str | None, only_id: str | None) -> tuple[list[OpenCodeLog], set[str]]:
     if not db_path.is_file():
         return [], set()
-    try:
-        with closing(_connect(db_path)) as conn:
-            sessions = _db_sessions(conn)
-            statuses = {}
-            activities = _db_activities(conn, only_id)
-            logs = []
-            for sid, session in sorted(sessions.items(), key=lambda item: item[1]["created"]):
-                if (cwd and session["directory"] != cwd) or (only_id and sid != only_id):
-                    continue
-                status = _worker_status(
-                    sid, sessions.get, lambda target: _db_own_status(conn, target), statuses,
-                )
-                if status is False:
-                    logs.append(OpenCodeLog(_db_key(db_path, sid), sid, session["directory"], activities.get(sid, 0)))
-            return logs, set(sessions)
-    except sqlite3.Error:
-        return [], set()
+    with _read_db(db_path) as conn:
+        sessions = _db_sessions(conn)
+        statuses = {}
+        activities = _db_activities(conn, only_id)
+        logs = []
+        for sid, session in sorted(sessions.items(), key=lambda item: item[1]["created"]):
+            if (cwd and session["directory"] != cwd) or (only_id and sid != only_id):
+                continue
+            status = _worker_status(
+                sid, sessions.get, lambda target: _db_own_status(conn, target), statuses,
+            )
+            if status is False:
+                logs.append(OpenCodeLog(_db_key(db_path, sid), sid, session["directory"], activities.get(sid, 0)))
+        return logs, set(sessions)
 
 
 def _parse_db_session(
     db_path: Path, session_id: str, since: int = 0,
 ) -> tuple[OpenCodeTranscript | None, int]:
-    try:
-        with closing(_connect(db_path)) as conn:
-            sessions = _db_sessions(conn, session_id)
-            if session_id not in sessions:
-                return None, 0
-            session = sessions[session_id]
-            updated = _db_activities(conn, session_id).get(session_id, 0)
-            turns, versions = [], {}
-            runs_auto = False
-            changed_ids = _db_changed_messages(conn, session_id, since) if since else None
-            for message_id, created, role, message, native, legacy in _db_entries(conn, session_id):
-                if changed_ids is not None and message_id not in changed_ids:
-                    continue
-                timestamp = _iso((message.get("time") or {}).get("created") or created)
-                parts = _merge_parts(_inline_parts(message), native)
-                runs_auto = runs_auto or (role == "assistant" and _parts_run_auto(parts + legacy))
-                _append_parts(turns, versions, message_id, message, role, timestamp, parts)
-    except sqlite3.Error:
-        return None, 0
+    with _read_db(db_path) as conn:
+        sessions = _db_sessions(conn, session_id)
+        if session_id not in sessions:
+            return None, 0
+        session = sessions[session_id]
+        updated = _db_activities(conn, session_id).get(session_id, 0)
+        turns, versions = [], {}
+        runs_auto = False
+        changed_ids = _db_changed_messages(conn, session_id, since) if since else None
+        for message_id, created, role, message, native, legacy in _db_entries(conn, session_id):
+            if changed_ids is not None and message_id not in changed_ids:
+                continue
+            timestamp = _iso((message.get("time") or {}).get("created") or created)
+            parts = _merge_parts(_inline_parts(message), native)
+            runs_auto = runs_auto or (role == "assistant" and _parts_run_auto(parts + legacy))
+            _append_parts(turns, versions, message_id, message, role, timestamp, parts)
     if not turns:
         return None, updated
     return OpenCodeTranscript(

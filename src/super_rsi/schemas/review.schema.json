@@ -53,6 +53,11 @@
         "scope"
       ],
       "properties": {
+        "evidence_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Timestamped source turn required for external support"
+        },
         "statement": {
           "type": "string",
           "minLength": 1
@@ -95,6 +100,11 @@
         "observation_summary"
       ],
       "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Task of this recall. Defaults to the review task for single-task reviews."
+        },
         "lesson_id": {
           "type": "string",
           "minLength": 1

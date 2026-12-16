@@ -140,6 +140,36 @@ class PublicationRecoveryTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "manual change")
         self.assertEqual(self.manager.store.get_revision(intent["revision_id"])["status"], "publishing")
 
+    def test_recovery_rejects_installed_release_after_its_lesson_is_archived(self) -> None:
+        for kind in ("new", "update"):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                candidate, _, base, _ = self.scenario(kind)
+                new_lesson = {**self.fixture.lesson, "lesson_id": "another"}
+                self.manager.store.create_lesson(new_lesson)
+                candidate = self.manager.propose(candidate["skill_name"], ["another"], candidate["content"], base or "")
+                self.crash(candidate["revision_id"], "publish", "installed")
+                self.fixture.engine.archive("another")
+                self.manager.recover_publications()
+                self.manager.recover_publications()
+                self.assertEqual(package_hash(self.manager.skills / candidate["skill_name"]), base)
+                self.assertEqual(self.manager.store.get_revision(candidate["revision_id"])["status"], "candidate")
+                registry = self.manager.store.registry()["skills"].get(candidate["skill_name"], {})
+                self.assertNotEqual(registry.get("current_revision"), candidate["revision_id"])
+
+    def test_publication_rechecks_lesson_after_committing_intent(self) -> None:
+        candidate = self.fixture.propose()
+        record = self.manager._record_publication_intent
+        def archive_after_intent(revision):
+            record(revision)
+            LearningEngine(self.root).archive(revision["lesson_ids"][0])
+        self.manager._record_publication_intent = archive_after_intent
+        with self.assertRaisesRegex(EvidenceError, "stable"):
+            self.manager.publish(candidate["revision_id"], "reviewer")
+        self.assertFalse((self.manager.skills / candidate["skill_name"]).exists())
+        self.assertEqual(self.manager.store.get_revision(candidate["revision_id"])["status"], "candidate")
+
     def inactive_rollback(self, *, identical: bool = False) -> tuple[dict, dict]:
         first = self.manager.publish(self.fixture.propose()["revision_id"], "reviewer")
         second_lesson = {**self.fixture.lesson, "lesson_id": "lesson_second", "statement": "Independent rule"}
