@@ -172,7 +172,7 @@ def run(args: argparse.Namespace) -> Any:
     command = args.command
     if command == "setup":
         return setup(
-            root, Path(__file__).parents[2], args.workspace, args.harness or detect_local_harnesses(),
+            root, None, args.workspace, args.harness or detect_local_harnesses(),
             schedule=args.schedule, force=args.force, dry_run=args.dry_run, notifications=args.notify,
             reviewer=args.reviewer,
             fallback_reviewers=args.fallback_reviewers,
@@ -278,6 +278,9 @@ def print_human(command: str, result: dict[str, Any]) -> None:
                 if review["reviewer"] != source["reviewer"]:
                     print(f"  failover: {source['reviewer']} -> {review['reviewer']} ({review['event_id']})")
             for error in source["errors"]:
+                if error.get("stage") == "sync":
+                    print(f"  sync failed: {error['error']}")
+                    continue
                 chain = " -> ".join(item["reviewer"] for item in error["attempts"]) or error["reviewer"]
                 print(f"  {error['event_id']} (reviewer={chain}): {error['error']}")
         repairs = result.get("repairs", {})

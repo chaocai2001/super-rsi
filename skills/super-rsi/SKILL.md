@@ -37,7 +37,9 @@ When creating a dedicated learning-only chat, start its first actual task messag
 
 Run `super-rsi next` to see whether anything needs attention.
 
-An unresolved external `harmed` immediately quarantines a rule. Repair creates a new provisional Lesson linked by `replaces_lesson_id`; it does not transfer stable evidence or mark old counterexamples resolved. A repair has a shared 60-second primary/fallback budget, at most three failures with one-hour backoff, and at most three automatic replacement generations. Unknown or self-assessment results cannot trigger harm quarantine or no-effect archival.
+Review and repair workers use the same failure policy: each Harness gets at most three attempts per run, with 5- and 15-minute backoff after the first two failures and immediate failover after the third. Invalid worker JSON follows the same policy, while session-identity and evidence-validation failures remain terminal. All attempts share the configured execution-time budget; backoff is not counted. There is no failure cooldown, so the next run starts with the preferred Harness again. Set `SUPER_RSI_RETRY_BACKOFF_SECONDS=300,900` to change the delays.
+
+An unresolved external `harmed` immediately quarantines a rule. Repair creates a new provisional Lesson linked by `replaces_lesson_id`; it does not transfer stable evidence or mark old counterexamples resolved. A repair has a shared 60-second execution budget across all attempts, at most three failures without cooldown, and at most three automatic replacement generations. Unknown or self-assessment results cannot trigger harm quarantine or no-effect archival.
 
 Use `super-rsi revise <lesson-id> --data @replacement.json` for an explicitly requested revision, or `super-rsi archive-lesson <lesson-id>` to stop an obsolete rule. These commands retain history. Protected or manually modified Skill copies require user handling; never override their locks or hashes. Newly stable replacement rules still need the ordinary Skill approval process.
 

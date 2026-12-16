@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "super-rsi"
-version = "0.7.0"
+version = "0.7.1"
 description = "Log-first, evidence-gated experiential learning for agents"
 requires-python = ">=3.11"
 dependencies = []
@@ -12,8 +12,10 @@ dependencies = []
 [project.scripts]
 super-rsi = "super_rsi.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["super_rsi", "super_rsi.adapters", "super_rsi.schemas", "super_rsi.bundled_skill"]
+package-dir = {"" = "src", "super_rsi.bundled_skill" = "skills/super-rsi"}
 
 [tool.setuptools.package-data]
 super_rsi = ["schemas/*.json", "opencode_plugin.js"]
+"super_rsi.bundled_skill" = ["SKILL.md"]

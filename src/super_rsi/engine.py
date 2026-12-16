@@ -431,24 +431,20 @@ class LearningEngine:
     def _replacement(self, lesson_id: str) -> dict[str, Any] | None:
         return self.store.replacement_for(lesson_id)
 
-    def next_repair(self, *, now: float | None = None) -> dict[str, Any] | None:
-        now = time.time() if now is None else now
+    def next_repair(self) -> dict[str, Any] | None:
         candidates = [
-            lesson for lesson in self.store.repair_candidates(now)
+            lesson for lesson in self.store.repair_candidates()
             if self.repair_generation(lesson["lesson_id"]) < 3
         ]
         return min(candidates, key=lambda lesson: (self._disable_cutoff(lesson), lesson["lesson_id"])) if candidates else None
 
     @mutation
-    def record_repair_failure(
-        self, lesson_id: str, error: str, *, now: float | None = None,
-    ) -> dict[str, Any]:
+    def record_repair_failure(self, lesson_id: str, error: str) -> dict[str, Any]:
         lesson = self.store.get_lesson(lesson_id)
         if lesson["status"] != "quarantined" or self._replacement(lesson_id) is not None:
             return lesson
-        now = time.time() if now is None else now
         lesson["repair_attempts"] = min(3, lesson.get("repair_attempts", 0) + 1)
-        lesson["repair_after"] = now + 3600
+        lesson["repair_after"] = 0
         lesson["repair_error"] = str(error)[-1000:]
         self.store.save_lesson(lesson)
         return self.store.get_lesson(lesson_id)

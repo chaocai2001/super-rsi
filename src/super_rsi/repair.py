@@ -100,9 +100,9 @@ def run_repair_worker(adapter, lesson: dict, usages: list[dict], timeout: float 
 
 def repair_with_failover(
     adapters: list, lesson: dict, usages: list[dict], timeout: float = 60,
-    repairer=run_repair_worker, unavailable: dict[str, str] | None = None,
+    repairer=run_repair_worker,
 ) -> tuple[dict, str, list[dict]]:
     return worker_with_failover(
         adapters, lambda adapter, budget: repairer(adapter, lesson, usages, timeout=budget),
-        timeout=timeout, unavailable=unavailable,
+        timeout=timeout,
     )

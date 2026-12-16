@@ -78,7 +78,7 @@ class CliEndToEndTest(unittest.TestCase):
             self.assertIn("skipped: internal learning worker", completed.stdout)
             self.assertFalse(home.exists())
 
-    def test_cli_failover_uses_backup_once_per_event_and_skips_failed_primary(self) -> None:
+    def test_cli_failover_uses_three_attempts_per_worker_without_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / "home"
@@ -109,7 +109,10 @@ class CliEndToEndTest(unittest.TestCase):
             failing.chmod(0o755)
             backup.chmod(0o755)
             counter = root / "failed-attempts"
-            environment = {**os.environ, "CODEX_BIN": str(failing), "KIMI_BIN": str(backup), "FAIL_COUNTER": str(counter)}
+            environment = {
+                **os.environ, "CODEX_BIN": str(failing), "KIMI_BIN": str(backup),
+                "FAIL_COUNTER": str(counter), "SUPER_RSI_RETRY_BACKOFF_SECONDS": "0,0",
+            }
             for session in ("session-a", "session-b"):
                 write_rollout(sessions / f"{session}.jsonl", workspace, session, "1 passed")
             command = [
@@ -122,10 +125,10 @@ class CliEndToEndTest(unittest.TestCase):
             source = result["sources"][0]
             self.assertEqual(source["reviewed"], 2)
             self.assertEqual(source["errors"], [])
-            self.assertEqual(counter.read_text(), "x")
+            self.assertEqual(counter.read_text(), "xxxxxx")
             self.assertTrue(all(item["reviewer"] == "kimi" for item in source["reviews"]))
-            self.assertEqual(source["reviews"][0]["attempts"][0]["status"], "unavailable")
-            self.assertEqual(source["reviews"][1]["attempts"][0]["status"], "skipped")
+            for review in source["reviews"]:
+                self.assertEqual([item["status"] for item in review["attempts"]], ["unavailable"] * 3 + ["ok"])
             store = Store(home)
             transcripts = [store.get_transcript(item["event_id"]) for item in source["reviews"]]
             self.assertEqual(len(transcripts), 2)
@@ -137,7 +140,7 @@ class CliEndToEndTest(unittest.TestCase):
             completed = subprocess.run([*command, "--no-failover"], capture_output=True, text=True, env=environment)
             self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
             self.assertEqual(Store(home).transcript_count() - len(Store(home).pending_transcripts()), 2)
-            self.assertEqual(counter.read_text(), "xx")
+            self.assertEqual(counter.read_text(), "xxxxxxxxx")
             source = json.loads(completed.stdout)["sources"][0]
             self.assertEqual(source["reviewed"], 0)
             self.assertEqual(source["fallback_reviewers"], [])
@@ -145,7 +148,7 @@ class CliEndToEndTest(unittest.TestCase):
             pending = Store(home).pending_transcripts()
             self.assertEqual(len(pending), 1)
             self.assertIsNotNone(pending[0]["error"])
-            self.assertGreater(pending[0]["retry_after"], 0)
+            self.assertEqual(pending[0]["retry_after"], 0)
 
     def test_log_recall_stable_publish_export_and_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

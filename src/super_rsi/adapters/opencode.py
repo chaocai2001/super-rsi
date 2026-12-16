@@ -112,6 +112,9 @@ class OpenCodeAdapter:
         )
         return [executable, "run", prompt]
 
+    def evaluation_command(self, prompt: str) -> list[str]:
+        return [*self.review_command(prompt), "--format", "json"]
+
     def log_key(self, log: OpenCodeLog) -> str:
         return log.key
 

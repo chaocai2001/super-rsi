@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 import time
 
+from .adapters.base import TruncatedLogError
 from .store import Store
 from .util import content_hash, utc_now
 
@@ -11,12 +12,14 @@ from .util import content_hash, utc_now
 class HarnessIngest:
     def __init__(self, store: Store):
         self.store = store
+        self.errors: list[dict] = []
 
     def sync(
         self, adapter, workspace: Path | None = None, idle_seconds: int = 0,
         session_id: str | None = None,
     ) -> list[dict]:
         synced = []
+        self.errors.clear()
         for path in adapter.find_log_files(workspace, session_id):
             modified = adapter.log_mtime(path) if hasattr(adapter, "log_mtime") else path.stat().st_mtime
             if idle_seconds and time.time() - modified < idle_seconds:
@@ -24,8 +27,12 @@ class HarnessIngest:
             incremental = hasattr(adapter, "parse_incremental")
             # OpenCode edits messages in place. Read its prior versions and persist
             # the delta under one lock, including when the active storage changes.
-            with self.store.transaction() if incremental else nullcontext():
-                event = self._sync_log(adapter, path, incremental)
+            try:
+                with self.store.transaction() if incremental else nullcontext():
+                    event = self._sync_log(adapter, path, incremental)
+            except TruncatedLogError as error:
+                self.errors.append({"stage": "sync", "source_file": str(path), "error": str(error)})
+                continue
             if event:
                 synced.append(event)
         return synced

@@ -88,6 +88,9 @@ class KimiAdapter:
         executable = os.environ.get("KIMI_BIN") or shutil.which("kimi") or str(self.home / "bin" / "kimi")
         return [executable, "-p", prompt]
 
+    def evaluation_command(self, prompt: str) -> list[str]:
+        return [*self.review_command(prompt), "--output-format", "stream-json"]
+
     @staticmethod
     def _session_dir(path: Path) -> Path:
         return path.parent.parent.parent

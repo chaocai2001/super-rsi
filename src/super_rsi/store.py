@@ -11,6 +11,7 @@ from typing import Any, Iterator
 from .util import canonical_json
 
 SCHEMA_VERSION = 1
+BUSY_TIMEOUT_SECONDS = 30
 SESSION_TRANSCRIPTS_INDEX = (
     "CREATE INDEX IF NOT EXISTS transcripts_session ON transcripts(source, session_id)"
 )
@@ -143,6 +144,16 @@ class Store:
 
     @staticmethod
     def _initialize(connection: sqlite3.Connection) -> None:
+        # Concurrent journal mode changes can return SQLITE_BUSY without waiting.
+        deadline = time.monotonic() + BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                break
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             return
@@ -168,11 +179,9 @@ class Store:
             raise
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=30)
+        connection = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_SECONDS)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA busy_timeout = 30000")
         return connection
 
     @contextmanager
@@ -284,9 +293,7 @@ class Store:
             ).fetchall()
         return [self._decode(row, ("payload",)) for row in rows]
 
-    def pending_transcripts(
-        self, source: str | None = None, session_id: str | None = None, respect_backoff: bool = False
-    ) -> list[dict[str, Any]]:
+    def pending_transcripts(self, source: str | None = None, session_id: str | None = None) -> list[dict[str, Any]]:
         query = "SELECT * FROM transcripts WHERE reviewed_at IS NULL"
         parameters: list[Any] = []
         if source:
@@ -295,10 +302,8 @@ class Store:
         if session_id:
             query += " AND session_id = ?"
             parameters.append(session_id)
-        if respect_backoff:
-            query += " AND retry_after <= ?"
-            parameters.append(time.time())
-        query += " ORDER BY created_at, event_id"
+        # A failed review rejoins the queue at its last attempt, alongside newly queued work.
+        query += " ORDER BY COALESCE(last_attempt_at, created_at), created_at, event_id"
         with self.read() as connection:
             rows = connection.execute(query, parameters).fetchall()
         return [
@@ -314,11 +319,11 @@ class Store:
                 (reviewed_at, event_id),
             )
 
-    def mark_review_failure(self, event_id: str, error: str, retry_after: float, attempted_at: str) -> None:
+    def mark_review_failure(self, event_id: str, error: str, attempted_at: str) -> None:
         with self.transaction() as connection:
             connection.execute(
                 "UPDATE transcripts SET error = ?, retry_after = ?, last_attempt_at = ? WHERE event_id = ?",
-                (error[-1000:], retry_after, attempted_at, event_id),
+                (error[-1000:], 0, attempted_at, event_id),
             )
 
     def recent_failures(self, limit: int = 3) -> list[dict[str, Any]]:
@@ -394,13 +399,13 @@ class Store:
             )
         return self._decode(row, ("scope", "required_capabilities"))
 
-    def repair_candidates(self, now: float) -> list[dict[str, Any]]:
+    def repair_candidates(self) -> list[dict[str, Any]]:
         with self.read() as connection:
             rows = connection.execute(
                 "SELECT * FROM lessons AS parent WHERE status = 'quarantined' "
-                "AND repair_attempts < 3 AND repair_after <= ? "
+                "AND repair_attempts < 3 "
                 "AND NOT EXISTS (SELECT 1 FROM lessons AS child WHERE child.replaces_lesson_id = parent.lesson_id) "
-                "ORDER BY updated_at, lesson_id", (now,),
+                "ORDER BY updated_at, lesson_id",
             ).fetchall()
         return [self._decode(row, ("scope", "required_capabilities")) for row in rows]
 

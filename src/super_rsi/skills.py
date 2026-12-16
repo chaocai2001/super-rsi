@@ -97,7 +97,7 @@ def replace_package(
         raise EvidenceError(f"unrecovered staged package: {staged}")
     had_target = target.exists()
     try:
-        if source.is_dir() and (any(source.iterdir()) or not remove_if_empty):
+        if not remove_if_empty or any(source.iterdir()):
             shutil.copytree(source, staged)
             if durable:
                 sync_package(staged)

@@ -98,25 +98,31 @@ if [[ $dry_run -eq 1 ]]; then
   exit 2
 fi
 
-for harness in ${harnesses[@]+"${harnesses[@]}"}; do
-  case "$harness" in
-    kimi) destination="${KIMI_CODE_HOME:-$HOME/.kimi-code}/skills" ;;
-    codex) destination="$HOME/.codex/skills" ;;
-    claude) destination="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" ;;
-    opencode) destination="$HOME/.config/opencode/skills" ;;
-    *) echo "unsupported harness: $harness" >&2; exit 2 ;;
-  esac
-  for skill in super-rsi; do
-    target="$destination/$skill"
-    if [[ -e "$target" && $force -eq 0 ]]; then
-      echo "refusing to overwrite $target; use --force to replace it" >&2
-      exit 3
-    fi
-    rm -rf "$target"
-    mkdir -p "$destination"
-    cp -R "$ROOT/skills/$skill" "$target"
-    echo "installed $skill into $target"
-  done
-done
+.venv/bin/python - "$ROOT/skills/super-rsi" "$force" ${harnesses[@]+"${harnesses[@]}"} <<'PY'
+import sys
+from pathlib import Path
+from super_rsi.automation import install_meta_skill
+from super_rsi.schema import EvidenceError
+from super_rsi.skills import skill_root
+
+source = Path(sys.argv[1])
+force = sys.argv[2] == "1"
+targets = []
+try:
+    for harness in sys.argv[3:]:
+        destination = skill_root(harness)
+        if destination is None:
+            print(f"unsupported harness: {harness}", file=sys.stderr)
+            sys.exit(2)
+        target = destination / "super-rsi"
+        install_meta_skill(source, target, force=force, dry_run=True)
+        targets.append(target)
+    for target in targets:
+        install_meta_skill(source, target, force=force)
+        print(f"installed super-rsi into {target}")
+except (EvidenceError, OSError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
+PY
 
 echo "Super-RSI installed without automatic setup. Run: $ROOT/install.sh --auto to install skills and enable scheduling."

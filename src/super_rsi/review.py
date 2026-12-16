@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from .adapters.base import WORKER_PROMPT_PREFIX, Transcript, Turn, render_transcript
 from .schema import ValidationError
 from .util import worker_environment
+
+
+class WorkerConfigurationError(ValidationError):
+    pass
 
 
 class ReviewUnavailableError(RuntimeError):
@@ -89,54 +96,62 @@ def review_with_failover(
     timeout: int = 600,
     recalls: list[dict] | None = None,
     reviewer=run_review_worker,
-    unavailable: dict[str, str] | None = None,
 ) -> tuple[dict, str, list[dict]]:
     return worker_with_failover(
         adapters,
         lambda adapter, budget: reviewer(adapter, transcript, recalls=recalls, timeout=budget),
-        timeout=timeout, unavailable=unavailable,
+        timeout=timeout,
     )
+
+
+def retry_delays() -> tuple[float, float]:
+    value = os.environ.get("SUPER_RSI_RETRY_BACKOFF_SECONDS", "300,900")
+    try:
+        delays = tuple(float(item) for item in value.split(","))
+    except ValueError as error:
+        raise WorkerConfigurationError("SUPER_RSI_RETRY_BACKOFF_SECONDS must contain two non-negative numbers") from error
+    if len(delays) != 2 or any(not math.isfinite(delay) or delay < 0 for delay in delays):
+        raise WorkerConfigurationError("SUPER_RSI_RETRY_BACKOFF_SECONDS must contain two non-negative numbers")
+    return delays
 
 
 def worker_with_failover(
     adapters: list, invoke, timeout: float = 600,
-    unavailable: dict[str, str] | None = None,
 ) -> tuple[dict, str, list[dict]]:
     if timeout <= 0:
-        raise ValidationError("review timeout must be positive")
+        raise WorkerConfigurationError("review timeout must be positive")
+    delays = retry_delays()
     candidates = {}
     for adapter in adapters:
         candidates.setdefault(adapter.name, adapter)
     if not candidates:
         raise ValidationError("at least one reviewer is required")
-    if unavailable is None:
-        unavailable = {}
     candidates = list(candidates.values())
-    deadline = time.monotonic() + timeout
+    attempt_timeout = timeout / (len(candidates) * 3)
     attempts = []
-    for index, adapter in enumerate(candidates):
+    last_error = None
+    for candidate_index, adapter in enumerate(candidates):
         name = adapter.name
-        if name in unavailable:
-            attempts.append({"reviewer": name, "status": "skipped", "error": unavailable[name]})
-            continue
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            attempts.append({"reviewer": name, "status": "skipped", "error": "review timeout budget exhausted"})
-            break
-        available_count = sum(item.name not in unavailable for item in candidates[index:])
-        attempt_timeout = remaining / available_count
-        try:
-            review = invoke(adapter, attempt_timeout)
-        except (ReviewUnavailableError, OSError, subprocess.TimeoutExpired) as error:
-            message = f"review timed out after {error.timeout} seconds" if isinstance(error, subprocess.TimeoutExpired) else str(error)
-            unavailable[name] = message[-1000:]
-            attempts.append({"reviewer": name, "status": "unavailable", "error": unavailable[name]})
-            continue
-        except ValidationError as error:
-            attempts.append({"reviewer": name, "status": "invalid", "error": str(error)})
-            raise ReviewResponseError(str(error), name, attempts) from error
-        attempts.append({"reviewer": name, "status": "ok"})
-        return review, name, attempts
+        for attempt in range(3):
+            try:
+                review = invoke(adapter, attempt_timeout)
+            except (ReviewUnavailableError, OSError, subprocess.TimeoutExpired, ValidationError) as error:
+                last_error = error
+                message = f"review timed out after {error.timeout} seconds" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+                status = "invalid" if isinstance(error, ValidationError) else "unavailable"
+                attempts.append({"reviewer": name, "status": status, "error": message[-1000:]})
+                if attempt < 2:
+                    delay = delays[attempt]
+                    print(f"{name} attempt {attempt + 1} failed; retrying in {delay:g} seconds", file=sys.stderr, flush=True)
+                    time.sleep(delay)
+                continue
+            attempts.append({"reviewer": name, "status": "ok"})
+            return review, name, attempts
+        if candidate_index + 1 < len(candidates):
+            following = candidates[candidate_index + 1].name
+            print(f"{name} failed 3 times; switching to {following}", file=sys.stderr, flush=True)
+    if isinstance(last_error, ValidationError):
+        raise ReviewResponseError(str(last_error), candidates[-1].name, attempts) from last_error
     details = "; ".join(f"{item['reviewer']}: {item['error']}" for item in attempts)
     raise ReviewUnavailableError(f"all reviewers unavailable: {details}", attempts)
 

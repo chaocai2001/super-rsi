@@ -193,7 +193,7 @@ class AutomationTest(unittest.TestCase):
                         "created_at": "2026-12-15T00:00:00Z",
                         "payload": {"source": source, "source_file": str(path), "session_id": event_id, "turns": turns},
                     })
-                    store.mark_review_failure(event_id, "old worker error", 9999999999, "2026-12-15T00:00:00Z")
+                    store.mark_review_failure(event_id, "old worker error", "2026-12-15T00:00:00Z")
             reviewer = mock.Mock(side_effect=AssertionError("internal session must not be reviewed"))
             result = run_auto(home, adapters, None, idle_seconds=0, reviewer=reviewer)
             self.assertEqual(sum(len(item["skipped"]) for item in result["sources"]), 4)
@@ -346,6 +346,7 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(result["sources"][0]["reviewed"], 2)
             stop.assert_called_once_with(None)
 
+    @mock.patch.dict(os.environ, {"SUPER_RSI_RETRY_BACKOFF_SECONDS": "0,0"})
     def test_invalid_backup_identity_preserves_failover_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -368,7 +369,7 @@ class AutomationTest(unittest.TestCase):
             )
             error = result["sources"][0]["errors"][0]
             self.assertEqual(error["reviewer"], "kimi")
-            self.assertEqual([item["status"] for item in error["attempts"]], ["unavailable", "invalid"])
+            self.assertEqual([item["status"] for item in error["attempts"]], ["unavailable"] * 3 + ["invalid"])
             self.assertEqual(engine.store.list_usage(), [])
 
     def test_identity_validation_failure_does_not_call_backup(self) -> None:
@@ -449,7 +450,7 @@ class AutomationTest(unittest.TestCase):
             os.utime(rollout, (old, old))
 
             def reviewer(adapter, transcript, recalls=None, timeout=None):
-                self.assertGreater(timeout, 599)
+                self.assertEqual(timeout, 200)
                 self.assertLessEqual(timeout, 600)
                 return {
                     "task_id": "task-auto", "session_id": transcript.session_id,
@@ -547,11 +548,13 @@ class AutomationTest(unittest.TestCase):
             self.assertEqual(reviewed, ["session-ended"])
             self.assertEqual(len(engine.store.list_usage()), 1)
 
-    def test_failed_review_uses_backoff(self) -> None:
+    def test_failed_review_retries_next_run_without_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             engine = LearningEngine(root / "home")
-            manager = SkillManager(root / "home", engine)
+            (engine.store.root / "setup.json").write_text('{"notifications": true}')
+            runner = mock.Mock(return_value=mock.Mock(returncode=0))
+            notifier = lambda home, actions: notify_actions(home, actions, runner)
             adapter = CodexAdapter(root / "sessions")
             rollout = root / "sessions" / "rollout-failure.jsonl"
             write_rollout(rollout, root, "session-failure")
@@ -562,17 +565,41 @@ class AutomationTest(unittest.TestCase):
                 raise RuntimeError("gateway unavailable")
 
             first = run_auto(
-                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer, notifier=notifier,
             )
             self.assertEqual(len(first["sources"][0]["errors"]), 1)
+            self.assertEqual(first["notification"], {"status": "sent", "actions": 1})
             second = run_auto(
-                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer,
+                engine.store.root, {"codex": adapter}, root, idle_seconds=0, reviewer=reviewer, notifier=notifier,
             )
-            self.assertEqual(second["sources"][0]["pending"], 0)
-            self.assertEqual(second["sources"][0]["backoff"], 1)
-            self.assertEqual(second["next"]["actions"][0]["command"], "super-rsi doctor")
+            self.assertEqual(second["sources"][0]["pending"], 1)
+            self.assertEqual(second["sources"][0]["backoff"], 0)
+            self.assertEqual(second["next"]["actions"][0]["command"], "super-rsi auto")
+            self.assertEqual(second["notification"], {"status": "unchanged", "actions": 1})
+            runner.assert_called_once()
             self.assertEqual(len(doctor(root / "home")["recent_failures"]), 1)
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
+
+    def test_review_limit_rotates_failures_and_processes_new_work(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = CodexAdapter(root / "sessions")
+            store = automation.Store(root / "home")
+            ingest = automation.HarnessIngest(store)
+            for session in ("fails-a", "fails-b", "healthy"):
+                write_rollout(root / "sessions" / f"{session}.jsonl", root, session)
+                ingest.sync(adapter)
+            calls = []
+
+            def reviewer(adapter, transcript, **kwargs):
+                calls.append(transcript.session_id)
+                if transcript.session_id.startswith("fails-"):
+                    raise RuntimeError("persistent worker failure")
+                return {"session_id": transcript.session_id, "task_id": "task", "applications": [], "lesson": None}
+
+            for _ in range(5):
+                run_auto(store.root, {"codex": adapter}, None, max_reviews=1, idle_seconds=0, reviewer=reviewer)
+            self.assertEqual(calls, ["fails-a", "fails-b", "healthy", "fails-a", "fails-b"])
 
     def test_auto_skips_active_sessions_and_dry_run_does_not_call_worker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -817,6 +844,43 @@ class AutomationTest(unittest.TestCase):
             finally:
                 automation.SKILL_ROOTS.clear()
                 automation.SKILL_ROOTS.update(original_roots)
+
+    def test_failed_forced_setup_preserves_installed_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kimi = root / "kimi"
+            installed = kimi / "skills" / "super-rsi" / "SKILL.md"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("previous version")
+            project = root / "project"
+            with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(kimi)}):
+                with self.assertRaisesRegex(EvidenceError, "missing Super-RSI skill"):
+                    setup(root / "home", project, root, ["kimi"], force=True)
+                self.assertEqual(installed.read_text(), "previous version")
+                source = project / "skills" / "super-rsi"
+                source.mkdir(parents=True)
+                (source / "SKILL.md").write_text("new version")
+                with mock.patch("super_rsi.skills.shutil.copytree", side_effect=OSError("copy failed")):
+                    with self.assertRaisesRegex(OSError, "copy failed"):
+                        setup(root / "home", project, root, ["kimi"], force=True)
+                self.assertEqual(installed.read_text(), "previous version")
+
+    def test_all_install_targets_are_validated_before_replacing_any(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kimi, claude = root / "kimi", root / "claude"
+            installed = kimi / "skills" / "super-rsi" / "SKILL.md"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("previous version")
+            conflict = claude / "skills" / "super-rsi"
+            conflict.parent.mkdir(parents=True)
+            conflict.write_text("user file")
+            with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(kimi), "CLAUDE_CONFIG_DIR": str(claude)}):
+                for preview in (True, False):
+                    with self.subTest(preview=preview), self.assertRaisesRegex(EvidenceError, "expected a skill directory"):
+                        setup(root / "state", None, root, ["kimi", "claude"], force=True, dry_run=preview)
+                    self.assertEqual(installed.read_text(), "previous version")
+                    self.assertEqual(conflict.read_text(), "user file")
 
     def test_setup_installs_session_end_hooks_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

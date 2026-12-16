@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,45 @@ from .skills import (
     revision_package_hash,
     skill_lock,
 )
-from .util import new_id, utc_now
+from .util import new_id, utc_now, worker_environment
+
+
+def _worker_events(output: str):
+    """Read a single JSON result or JSONL events, most recent first."""
+    if not output.strip():
+        return
+    try:
+        yield json.loads(output)
+    except json.JSONDecodeError:
+        for line in reversed(output.split("\n")):
+            if line.lstrip().startswith("{"):
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+
+def _worker_status(output: str) -> str | None:
+    for event in _worker_events(output):
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in ("error", "turn.failed") or (set(event) == {"error"} and event["error"]):
+            return "error"
+        if kind == "result":
+            if event.get("is_error") is True or str(event.get("subtype", "")).startswith("error"):
+                return "error"
+            if event.get("is_error") is False or event.get("subtype") == "success":
+                return "ok"
+        if kind == "turn.completed":
+            return "ok"
+        if kind == "step_finish" and isinstance(event.get("part"), dict):
+            reason = event["part"].get("reason")
+            if reason == "error":
+                return "error"
+            if reason == "stop":
+                return "ok"
+    return None
 
 
 class EvaluationRunner:
@@ -90,18 +129,22 @@ class EvaluationRunner:
                 prompt += "\n\nApply the following candidate skill:\n" + (skill / "SKILL.md").read_text(encoding="utf-8")
                 prompt += f"\n\nCandidate package directory: {skill}\nRead its supporting files relative to this directory."
             try:
+                command = getattr(self.adapter, "evaluation_command", self.adapter.review_command)
                 worker = subprocess.run(
-                    self.adapter.review_command(prompt),
+                    command(prompt),
                     cwd=workspace,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
                     check=False,
+                    env=worker_environment(),
                 )
             except subprocess.TimeoutExpired:
                 return {"status": "unknown", "error": "worker_timeout"}
             if worker.returncode:
                 return {"status": "unknown", "worker_exit_code": worker.returncode}
+            if (_worker_status(worker.stdout) or _worker_status(worker.stderr)) == "error":
+                return {"status": "unknown", "error": "worker_reported_error"}
             if skill is not None and package_hash(skill) != expected_hash:
                 return {"status": "unknown", "error": "candidate_package_modified"}
             try:

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from super_rsi.adapters.base import is_worker_prompt, strip_context_wrappers
 from super_rsi.adapters.codex import CodexAdapter
 from super_rsi.adapters.kimi import KimiAdapter
+from super_rsi.automation import run_auto
+from super_rsi.cli import print_human
 from super_rsi.ingest import HarnessIngest
 from super_rsi.store import Store
 
@@ -156,6 +160,82 @@ class KimiAdapterTest(unittest.TestCase):
 
 
 class CodexAdapterTest(unittest.TestCase):
+    def test_large_metadata_keeps_session_and_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "rollout.jsonl"
+            adapter = CodexAdapter(root)
+            for id_field in ("id", "session_id"):
+                with self.subTest(id_field=id_field):
+                    metadata = {
+                        id_field: "session-a", "cwd": str(root),
+                        "base_instructions": {"text": "abcdefgh" * 10000},
+                    }
+                    write_jsonl(path, [
+                        {"type": "session_meta", "payload": metadata},
+                        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "task"}},
+                    ])
+                    self.assertEqual(adapter.find_log_files(root, "session-a"), [path])
+                    transcript, _ = adapter.parse_file(path)
+                    self.assertEqual((transcript.session_id, transcript.cwd), ("session-a", str(root)))
+
+    def test_incremental_jsonl_preserves_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logs = root / "logs"
+            path = logs / "session-a.jsonl"
+            write_jsonl(path, [
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "task"}},
+            ])
+            ingest = HarnessIngest(Store(root / "store"))
+            adapter = CodexAdapter(logs)
+            ingest.sync(adapter)
+            output = "first\u2028second\u0085third\u2029fourth"
+            with path.open("a", encoding="utf-8") as handle:
+                record = {"type": "response_item", "payload": {"type": "function_call_output", "output": output}}
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            event, = ingest.sync(adapter)
+            self.assertEqual([turn["text"] for turn in event["payload"]["turns"]], [output])
+            self.assertEqual(ingest.sync(adapter), [])
+
+    def test_truncated_log_reports_error_and_other_logs_continue(self) -> None:
+        def message(text):
+            return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, logs = root / "store", root / "logs"
+            broken, healthy = logs / "a.jsonl", logs / "b.jsonl"
+            original = [message("task"), message("first outcome")]
+            write_jsonl(broken, original)
+            adapter = CodexAdapter(logs)
+            store = Store(home)
+            HarnessIngest(store).sync(adapter)
+            saved_cursor = store.cursor(str(broken))
+            history = store.transcripts_for_file(str(broken))
+            write_jsonl(broken, original[:1])
+            write_jsonl(healthy, [message("another task")])
+            for expected_syncs in (1, 0):
+                result = run_auto(home, {"codex": adapter}, None, idle_seconds=0, max_reviews=0)
+                self.assertEqual(result["status"], "degraded")
+                source, = result["sources"]
+                self.assertEqual(source["synced"], expected_syncs)
+                error, = source["errors"]
+                self.assertEqual(error["source_file"], str(broken))
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    print_human("auto", result)
+                self.assertIn(str(broken), output.getvalue())
+                self.assertEqual(store.cursor(str(healthy)), healthy.stat().st_size)
+                self.assertEqual(store.cursor(str(broken)), saved_cursor)
+                self.assertEqual(store.transcripts_for_file(str(broken)), history)
+            write_jsonl(broken, [*original, message("later outcome")])
+            result = run_auto(home, {"codex": adapter}, None, idle_seconds=0, max_reviews=0)
+            self.assertEqual(result["status"], "ok")
+            deltas = store.transcripts_for_file(str(broken))
+            self.assertEqual(len(deltas), 2)
+            self.assertEqual([turn["text"] for turn in deltas[1]["payload"]["turns"]], ["later outcome"])
+
     def test_memory_workers_and_descendants_are_excluded_across_parent_formats(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

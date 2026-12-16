@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +26,21 @@ def transcript_event(event_id="event_1", offset=0):
 
 
 class StoreTest(unittest.TestCase):
+    def test_first_open_retries_wal_switch_while_another_connection_holds_a_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "state.db"
+            with closing(sqlite3.connect(database)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                contender = sqlite3.connect(database, timeout=0)
+                with mock.patch("super_rsi.store.sqlite3.connect", return_value=contender), mock.patch(
+                    "super_rsi.store.time.sleep", side_effect=lambda _: other.rollback(),
+                ) as retry:
+                    Store(root)
+                retry.assert_called_once()
+                self.assertEqual(other.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertEqual(other.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+
     def test_concurrent_initialization_rechecks_version_after_taking_the_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -226,12 +242,17 @@ class StoreTest(unittest.TestCase):
             with self.assertRaises(KeyError):
                 store.get_usage("missing")
 
-    def test_failure_backoff_and_reviewed_state(self) -> None:
+    def test_failure_has_no_cooldown_and_reviewed_state_clears_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))
             store.save_transcript(transcript_event())
-            store.mark_review_failure("event_1", "unavailable", 4102444800, "2026-01-01T00:00:00Z")
-            self.assertEqual(store.pending_transcripts(respect_backoff=True), [])
+            store.mark_review_failure("event_1", "unavailable", "2026-01-01T00:00:00Z")
+            pending = store.pending_transcripts()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["retry_after"], 0)
+            with store.transaction() as connection:
+                connection.execute("UPDATE transcripts SET retry_after = 4102444800 WHERE event_id = 'event_1'")
+            self.assertEqual(len(store.pending_transcripts()), 1)
             self.assertEqual(store.recent_failures()[0]["error"], "unavailable")
             store.mark_reviewed("event_1", "2026-01-02T00:00:00Z")
             self.assertEqual(store.pending_transcripts(), [])

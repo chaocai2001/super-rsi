@@ -592,18 +592,21 @@ class LearningEngineTest(unittest.TestCase):
         self.assertEqual(result["action"], "archive")
         self.assertEqual(len(self.engine.store.list_lessons()), 4)
 
-    def test_repair_failures_back_off_and_stop_after_three_attempts(self) -> None:
+    def test_repair_failures_have_no_cooldown_and_stop_after_three_attempts(self) -> None:
         old = self.lesson()
         self.reuse(old, result="harmed")
-        for attempt, now in ((1, 1000), (2, 4600), (3, 8200)):
-            failed = self.engine.record_repair_failure(old["lesson_id"], "unavailable", now=now)
+        for attempt in range(1, 4):
+            failed = self.engine.record_repair_failure(old["lesson_id"], "unavailable")
             self.assertEqual(failed["repair_attempts"], attempt)
-            self.assertEqual(failed["repair_after"], now + 3600)
-            self.assertIsNone(self.engine.next_repair(now=now + 3599))
-        self.assertIsNone(self.engine.next_repair(now=99999))
+            self.assertEqual(failed["repair_after"], 0)
+            if attempt < 3:
+                failed["repair_after"] = 4102444800
+                self.engine.store.save_lesson(failed)
+                self.assertEqual(self.engine.next_repair()["lesson_id"], old["lesson_id"])
+        self.assertIsNone(self.engine.next_repair())
         self.assertEqual(self.engine.store.get_lesson(old["lesson_id"])["status"], "quarantined")
         revised = self.engine.revise(old["lesson_id"], self.replacement())
-        stale = self.engine.record_repair_failure(old["lesson_id"], "late failure", now=100000)
+        stale = self.engine.record_repair_failure(old["lesson_id"], "late failure")
         self.assertEqual(stale["status"], "archived")
         self.assertEqual(stale["repair_attempts"], 3)
         self.assertEqual(self.engine.store.get_lesson(revised["lesson"]["lesson_id"])["status"], "provisional")

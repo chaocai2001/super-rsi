@@ -84,6 +84,9 @@ class ClaudeAdapter:
         executable = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
         return [executable, "-p", prompt]
 
+    def evaluation_command(self, prompt: str) -> list[str]:
+        return [*self.review_command(prompt), "--output-format", "json"]
+
     def worker_session_status(self, path: Path) -> bool | None:
         prompt = first_user_prompt(path, self._user_text)
         if is_worker_prompt(prompt) or file_runs_auto(path, self._tool_calls):

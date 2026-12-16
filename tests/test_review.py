@@ -25,6 +25,9 @@ class FailoverTest(unittest.TestCase):
         self.codex = SimpleNamespace(name="codex")
         self.kimi = SimpleNamespace(name="kimi")
         self.review = {"task_id": "task-a", "session_id": "session-a", "applications": [], "lesson": None}
+        self.environment = mock.patch.dict(os.environ, {"SUPER_RSI_RETRY_BACKOFF_SECONDS": "0,0"})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
 
     def test_successful_primary_does_not_call_backup(self) -> None:
         reviewer = mock.Mock(return_value=self.review)
@@ -33,73 +36,76 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(reviewer.call_count, 1)
         self.assertEqual(attempts, [{"reviewer": "codex", "status": "ok"}])
 
-    def test_service_failure_timeout_and_missing_cli_use_backup(self) -> None:
+    def test_second_attempt_success_does_not_call_backup(self) -> None:
+        reviewer = mock.Mock(side_effect=[ReviewUnavailableError("HTTP 503"), self.review])
+        result, used, attempts = review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
+        self.assertEqual((result, used), (self.review, "codex"))
+        self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual([item["status"] for item in attempts], ["unavailable", "ok"])
+
+    def test_service_failure_timeout_and_missing_cli_use_backup_after_three_attempts(self) -> None:
         for error in (ReviewUnavailableError("HTTP 503"), subprocess.TimeoutExpired("codex", 5), FileNotFoundError("codex")):
             with self.subTest(error=type(error).__name__):
-                reviewer = mock.Mock(side_effect=[error, self.review])
+                reviewer = mock.Mock(side_effect=[error, error, error, self.review])
                 result, used, attempts = review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
                 self.assertEqual((result, used), (self.review, "kimi"))
-                self.assertEqual([item["status"] for item in attempts], ["unavailable", "ok"])
+                self.assertEqual([item["status"] for item in attempts], ["unavailable"] * 3 + ["ok"])
 
-    def test_batch_cache_skips_failed_primary_but_next_batch_retries_it(self) -> None:
-        unavailable = {}
-        reviewer = mock.Mock(side_effect=[ReviewUnavailableError("HTTP 403"), self.review, self.review])
-        review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer, unavailable=unavailable)
-        _, used, attempts = review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer, unavailable=unavailable)
-        self.assertEqual(used, "kimi")
-        self.assertEqual(reviewer.call_count, 3)
-        self.assertEqual(attempts[0]["status"], "skipped")
-        next_batch = mock.Mock(return_value=self.review)
-        review_with_failover([self.codex, self.kimi], self.transcript, reviewer=next_batch)
-        self.assertIs(next_batch.call_args.args[0], self.codex)
+    def test_invalid_review_json_uses_same_three_attempt_policy(self) -> None:
+        reviewer = mock.Mock(side_effect=[ValidationError("invalid JSON")] * 3 + [self.review])
+        result, used, attempts = review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
+        self.assertEqual((result, used), (self.review, "kimi"))
+        self.assertEqual([item["status"] for item in attempts], ["invalid"] * 3 + ["ok"])
 
-    def test_invalid_review_json_does_not_fail_over(self) -> None:
+    def test_invalid_responses_from_all_workers_preserve_final_reviewer(self) -> None:
         reviewer = mock.Mock(side_effect=ValidationError("invalid JSON"))
-        with self.assertRaises(ValidationError):
-            review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
-        self.assertEqual(reviewer.call_count, 1)
-
-    def test_invalid_backup_response_preserves_attempt_chain_without_marking_it_unavailable(self) -> None:
-        unavailable = {}
-        reviewer = mock.Mock(side_effect=[ReviewUnavailableError("HTTP 503"), ValidationError("invalid JSON")])
         with self.assertRaises(ValidationError) as caught:
-            review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer, unavailable=unavailable)
+            review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
         self.assertEqual(caught.exception.reviewer, "kimi")
-        self.assertEqual([item["status"] for item in caught.exception.attempts], ["unavailable", "invalid"])
-        self.assertEqual(set(unavailable), {"codex"})
-        self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual(reviewer.call_count, 6)
 
-    def test_all_unavailable_reports_all_attempts_without_duplicate_reviewers(self) -> None:
+    def test_invalid_backup_response_preserves_complete_attempt_chain(self) -> None:
+        reviewer = mock.Mock(side_effect=[
+            ReviewUnavailableError("HTTP 503"), ReviewUnavailableError("HTTP 503"),
+            ReviewUnavailableError("HTTP 503"), ValidationError("invalid JSON"),
+            ValidationError("invalid JSON"), ValidationError("invalid JSON"),
+        ])
+        with self.assertRaises(ValidationError) as caught:
+            review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
+        self.assertEqual(caught.exception.reviewer, "kimi")
+        self.assertEqual([item["status"] for item in caught.exception.attempts], ["unavailable"] * 3 + ["invalid"] * 3)
+        self.assertEqual(reviewer.call_count, 6)
+
+    def test_all_unavailable_reports_three_attempts_without_duplicate_reviewers(self) -> None:
         reviewer = mock.Mock(side_effect=ReviewUnavailableError("service down"))
         with self.assertRaises(ReviewUnavailableError) as caught:
             review_with_failover([self.codex, self.codex, self.kimi], self.transcript, reviewer=reviewer)
-        self.assertEqual(reviewer.call_count, 2)
-        self.assertEqual([item["reviewer"] for item in caught.exception.attempts], ["codex", "kimi"])
+        self.assertEqual(reviewer.call_count, 6)
+        self.assertEqual([item["reviewer"] for item in caught.exception.attempts], ["codex"] * 3 + ["kimi"] * 3)
 
-    def test_timeout_budget_is_shared_with_backup(self) -> None:
-        reviewer = mock.Mock(side_effect=[subprocess.TimeoutExpired("codex", 5), self.review])
-        with mock.patch("super_rsi.review.time.monotonic", side_effect=[0, 0, 5]):
-            review_with_failover([self.codex, self.kimi], self.transcript, timeout=10, reviewer=reviewer)
-        self.assertEqual([call.kwargs["timeout"] for call in reviewer.call_args_list], [5, 5])
+    def test_timeout_budget_is_shared_by_all_attempts(self) -> None:
+        reviewer = mock.Mock(side_effect=[subprocess.TimeoutExpired("codex", 5)] * 3 + [self.review])
+        review_with_failover([self.codex, self.kimi], self.transcript, timeout=10, reviewer=reviewer)
+        self.assertEqual([call.kwargs["timeout"] for call in reviewer.call_args_list], [10 / 6] * 4)
 
     def test_timeout_attempt_does_not_log_the_review_prompt(self) -> None:
         reviewer = mock.Mock(side_effect=[subprocess.TimeoutExpired(["codex", "private transcript"], 5), self.review])
         _, _, attempts = review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
         self.assertNotIn("private transcript", str(attempts))
 
-    def test_fractional_budget_does_not_round_up_backup_timeout(self) -> None:
-        reviewer = mock.Mock(side_effect=[ReviewUnavailableError("service down"), self.review])
-        with mock.patch("super_rsi.review.time.monotonic", side_effect=[0, 0.1, 0.6]):
-            review_with_failover([self.codex, self.kimi], self.transcript, timeout=1, reviewer=reviewer)
-        self.assertAlmostEqual(reviewer.call_args_list[0].kwargs["timeout"], 0.45)
-        self.assertAlmostEqual(reviewer.call_args_list[1].kwargs["timeout"], 0.4)
+    def test_default_retry_delays_and_no_sleep_before_fallback(self) -> None:
+        reviewer = mock.Mock(side_effect=[ReviewUnavailableError("service down")] * 3 + [self.review])
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch("super_rsi.review.time.sleep") as sleep:
+            review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [300.0, 900.0])
 
-    def test_exhausted_budget_does_not_start_backup(self) -> None:
-        reviewer = mock.Mock(side_effect=ReviewUnavailableError("timeout"))
-        with mock.patch("super_rsi.review.time.monotonic", side_effect=[0, 0, 10]):
-            with self.assertRaisesRegex(ReviewUnavailableError, "budget exhausted"):
-                review_with_failover([self.codex, self.kimi], self.transcript, timeout=10, reviewer=reviewer)
-        self.assertEqual(reviewer.call_count, 1)
+    def test_invalid_retry_delays_stop_before_calling_workers(self) -> None:
+        reviewer = mock.Mock(return_value=self.review)
+        for value in ("", "1", "-1,2", "1,2,3", "abc,2", "nan,2"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"SUPER_RSI_RETRY_BACKOFF_SECONDS": value}):
+                with self.assertRaises(ValidationError):
+                    review_with_failover([self.codex, self.kimi], self.transcript, reviewer=reviewer)
+        self.assertEqual(reviewer.call_count, 0)
 
     def test_nonzero_cli_exit_is_classified_as_unavailable(self) -> None:
         adapter = SimpleNamespace(review_command=lambda prompt: ["codex", prompt])

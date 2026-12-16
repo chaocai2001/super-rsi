@@ -23,10 +23,10 @@ from .adapters.kimi import KimiAdapter
 from .adapters.opencode import OpenCodeAdapter
 from .engine import LearningEngine
 from .ingest import HarnessIngest
-from .review import review_with_failover, run_review_worker, transcript_from_event
+from .review import WorkerConfigurationError, review_with_failover, run_review_worker, transcript_from_event
 from .repair import repair_with_failover, run_repair_worker, validate_repair_response
 from .schema import EXTERNAL_SOURCES, EvidenceError, ValidationError
-from .skills import DEFAULT_SKILL_ROOTS, SkillManager, skill_root
+from .skills import DEFAULT_SKILL_ROOTS, SkillManager, replace_package, skill_root
 from .store import Store
 from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, is_internal_worker, read_json, utc_now
 
@@ -242,10 +242,8 @@ def doctor(root: Path, adapters: dict | None = None) -> dict:
 
 
 def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
-    all_pending = engine.store.pending_transcripts()
-    now = time.time()
-    pending = [event for event in all_pending if event["retry_after"] <= now]
-    failed = len(all_pending) - len(pending)
+    pending = engine.store.pending_transcripts()
+    failed = sum(event.get("error") is not None for event in pending)
     lessons = engine.store.list_lessons()
     revisions = engine.store.list_revisions()
     candidates = [item for item in revisions if item["status"] == "candidate"]
@@ -253,15 +251,15 @@ def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
     drafted_lessons = {lesson_id for item in revisions for lesson_id in item["lesson_ids"]}
     undrafted = [item for item in stable if item["lesson_id"] not in drafted_lessons]
     actions = []
-    if failed:
-        actions.append({
-            "command": "super-rsi doctor",
-            "reason": f"{failed} 个评审失败，正在退避；请先检查 harness、网络和凭证",
-        })
     if pending:
         actions.append({
             "command": "super-rsi auto",
             "reason": f"{len(pending)} 个会话等待同步或评审",
+        })
+    if failed:
+        actions.append({
+            "command": "super-rsi doctor",
+            "reason": f"{failed} 条日志评审失败，可查看最近的错误；下一轮会自动重试",
         })
     if undrafted:
         actions.append({
@@ -291,8 +289,7 @@ def next_actions(engine: LearningEngine, manager: SkillManager) -> dict:
             "command": f"super-rsi revise {lesson['lesson_id']} --data @replacement.json" if exhausted else "super-rsi auto",
             "reason": (
                 f"规则已隔离：{reason}；自动修订失败三次，需要人工修订或 archive-lesson"
-                if exhausted else f"规则已隔离：{reason}；自动修订等待退避" if lesson.get("repair_after", 0) > now
-                else f"规则已隔离：{reason}；等待自动修订"
+                if exhausted else f"规则已隔离：{reason}；等待自动修订"
             ),
         })
     blocked_candidates = []
@@ -421,14 +418,12 @@ def _select_pending_reviews(
             except OSError:
                 pass
         idle_events.append(event)
-    ready = [event for event in idle_events if event["retry_after"] <= now]
-    backoff = len(idle_events) - len(ready)
-    return ready[:max_reviews], backoff, skipped
+    return idle_events[:max_reviews], 0, skipped
 
 
 def _review_pending(
     engine: LearningEngine, events: list[dict], primary_adapter, fallback_adapters: list,
-    timeout: int, reviewer, unavailable_reviewers: dict[str, str], skill_stop=None,
+    timeout: int, reviewer, skill_stop=None,
 ) -> tuple[list[dict], list[dict]]:
     reviews = []
     errors = []
@@ -440,7 +435,7 @@ def _review_pending(
             recalls = engine.recalls_for_event(event)
             review, used_reviewer, attempts = review_with_failover(
                 [primary_adapter, *fallback_adapters], transcript,
-                recalls=recalls, timeout=timeout, reviewer=reviewer, unavailable=unavailable_reviewers,
+                recalls=recalls, timeout=timeout, reviewer=reviewer,
             )
             applied = engine.apply_review(
                 review, event["event_id"], transcript.source, transcript.cwd,
@@ -457,6 +452,8 @@ def _review_pending(
                 "reviewer": used_reviewer,
                 "attempts": attempts,
             })
+        except WorkerConfigurationError:
+            raise
         except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             if isinstance(error, (ValidationError, EvidenceError, KeyError)) and attempts:
                 attempts[-1] = {**attempts[-1], "status": "invalid", "error": str(error)}
@@ -465,11 +462,11 @@ def _review_pending(
                 "reviewer": getattr(error, "reviewer", used_reviewer),
                 "attempts": getattr(error, "attempts", attempts),
             })
-            engine.store.mark_review_failure(event["event_id"], str(error), time.time() + 3600, utc_now())
+            engine.store.mark_review_failure(event["event_id"], str(error), utc_now())
     return reviews, errors
 
 
-def _repair_one(engine: LearningEngine, adapters: list, repairer, unavailable: dict[str, str]) -> dict:
+def _repair_one(engine: LearningEngine, adapters: list, repairer) -> dict:
     result = {"attempted": 0, "repaired": [], "archived": [], "errors": []}
     lesson = engine.next_repair()
     if lesson is None or not adapters:
@@ -481,11 +478,10 @@ def _repair_one(engine: LearningEngine, adapters: list, repairer, unavailable: d
     try:
         response, used_reviewer, attempts = repair_with_failover(
             adapters, lesson, engine.store.usage_for_lesson(lesson_id),
-            timeout=60, repairer=repairer, unavailable=unavailable,
+            timeout=60, repairer=repairer,
         )
         validate_repair_response(response)
         if response["action"] == "defer":
-            # A deliberate uncertainty result is not a service failure, but still backs off.
             engine.record_repair_failure(lesson_id, response["reason"])
             return result
         applied = engine.apply_repair(lesson_id, response)
@@ -497,6 +493,8 @@ def _repair_one(engine: LearningEngine, adapters: list, repairer, unavailable: d
         else:
             entry["already_applied"] = applied.get("already_applied", False)
             result["archived"].append(entry)
+    except WorkerConfigurationError:
+        raise
     except (RuntimeError, ValueError, KeyError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         if isinstance(error, (ValidationError, EvidenceError, KeyError)) and attempts:
             attempts[-1] = {**attempts[-1], "status": "invalid", "error": str(error)}
@@ -616,7 +614,6 @@ def _run_auto(
 ) -> dict:
     workspace = workspace.resolve() if workspace else None
     results = []
-    unavailable_reviewers: dict[str, str] = {}
     fallbacks = fallback_adapters or []
     lock = nullcontext() if dry_run else auto_lock(engine.store.root)
     skill_stops = {"changed": [], "attention": [], "errors": []}
@@ -637,13 +634,14 @@ def _run_auto(
             engine.restore_public_evidence()
             stop_invalid_skills()
         for name, adapter in adapters.items():
-            synced = HarnessIngest(engine.store).sync(adapter, workspace, idle_seconds, session_id)
+            ingest = HarnessIngest(engine.store)
+            synced = ingest.sync(adapter, workspace, idle_seconds, session_id)
             pending, backoff, skipped = _select_pending_reviews(
                 engine.store, name, session_id, idle_seconds, max_reviews, adapter, workspace,
             )
             primary = review_adapter or adapter
             reviews, errors = ([], []) if dry_run else _review_pending(
-                engine, pending, primary, fallbacks, timeout, reviewer, unavailable_reviewers, stop_invalid_skills,
+                engine, pending, primary, fallbacks, timeout, reviewer, stop_invalid_skills,
             )
             results.append({
                 "source": name,
@@ -655,11 +653,11 @@ def _run_auto(
                 "skipped": skipped,
                 "reviewed": len(reviews),
                 "reviews": reviews,
-                "errors": errors,
+                "errors": [*ingest.errors, *errors],
             })
         if not dry_run:
             primary = review_adapter or next(iter(adapters.values()), None)
-            repairs = _repair_one(engine, [primary, *fallbacks] if primary else fallbacks, repairer, unavailable_reviewers)
+            repairs = _repair_one(engine, [primary, *fallbacks] if primary else fallbacks, repairer)
             disabled = {item["lesson_id"] for kind in ("repaired", "archived") for item in repairs[kind]}
             if disabled:
                 stop_invalid_skills(disabled)
@@ -694,9 +692,20 @@ def auto_lock(root: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def install_meta_skill(source: Path, target: Path, *, force: bool, dry_run: bool = False) -> None:
+    if not (source / "SKILL.md").is_file():
+        raise EvidenceError(f"missing Super-RSI skill in {source}")
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise EvidenceError(f"expected a skill directory at {target}")
+    if target.exists() and not force:
+        raise EvidenceError(f"refusing to overwrite {target}; use --force")
+    if not dry_run:
+        replace_package(source, target)
+
+
 def setup(
     root: Path,
-    project_root: Path,
+    project_root: Path | None,
     workspace: Path,
     selected: list[str],
     schedule: bool = False,
@@ -723,25 +732,20 @@ def setup(
     if not isinstance(fallback_reviewers, list) or any(name not in LEARNING_SOURCES for name in fallback_reviewers):
         raise EvidenceError("fallback reviewers must be a list of supported harnesses")
     fallback_reviewers = list(dict.fromkeys(fallback_reviewers))
-    if not dry_run and not force:
-        for name in selected:
-            target = skill_root(name) / "super-rsi"
-            if target.exists():
-                raise EvidenceError(f"refusing to overwrite {target}; use --force")
     learning_sources = [name for name in selected if name in LEARNING_SOURCES]
+    source = Path(__file__).with_name("bundled_skill")
+    if project_root is not None or not source.is_dir():
+        # Editable installations keep the same resource in the source tree.
+        source = (project_root or Path(__file__).resolve().parents[2]) / "skills" / "super-rsi"
+    targets = [(name, skill_root(name) / "super-rsi") for name in selected]
+    for _, target in targets:
+        install_meta_skill(source, target, force=force or dry_run, dry_run=True)
     hook_actions = install_session_hooks(root, learning_sources, dry_run=True, force=force)
     actions = []
-    for name in selected:
-        source = project_root / "skills" / "super-rsi"
-        target = skill_root(name) / "super-rsi"
+    for name, target in targets:
         actions.append({"action": "install_skill", "harness": name, "target": str(target)})
         if not dry_run:
-            if target.exists():
-                if not force:
-                    raise EvidenceError(f"refusing to overwrite {target}; use --force")
-                shutil.rmtree(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(source, target)
+            install_meta_skill(source, target, force=force)
     if not dry_run:
         hook_actions = install_session_hooks(root, learning_sources, dry_run=False, force=force)
     actions.extend(hook_actions)

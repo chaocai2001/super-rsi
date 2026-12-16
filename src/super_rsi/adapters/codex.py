@@ -44,7 +44,7 @@ class CodexAdapter:
         for path, metadata in entries:
             if expected and metadata.get("cwd") != expected:
                 continue
-            if session_id and metadata.get("id") != session_id:
+            if session_id and (metadata.get("id") or metadata.get("session_id")) != session_id:
                 continue
             if self.worker_session_status(path, metadata_index) is not False:
                 continue
@@ -151,6 +151,9 @@ class CodexAdapter:
             executable = str(next((path for path in candidates if path.exists()), "codex"))
         return [executable, "exec", "--ephemeral", prompt]
 
+    def evaluation_command(self, prompt: str) -> list[str]:
+        return [*self.review_command(prompt), "--json"]
+
     @staticmethod
     def _user_text(record: dict) -> str:
         payload = record.get("payload") or {}
@@ -169,10 +172,12 @@ class CodexAdapter:
     def _metadata(path: Path) -> dict:
         try:
             with path.open("rb") as handle:
-                chunk = handle.read(65536)
+                for line in handle:
+                    if not line.endswith(b"\n"):
+                        break
+                    for record in decode_records(line):
+                        if record.get("type") == "session_meta":
+                            return record.get("payload") or {}
         except OSError:
-            return {}
-        for record in decode_records(chunk):
-            if record.get("type") == "session_meta":
-                return record.get("payload") or {}
+            pass
         return {}

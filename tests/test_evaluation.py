@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from super_rsi.engine import LearningEngine
-from super_rsi.evaluation import EvaluationRunner
+from super_rsi.evaluation import EvaluationRunner, _worker_status
 from super_rsi.schema import EvidenceError, ValidationError, compare_evaluation_cases
 from super_rsi.skills import package_hash
 
@@ -153,6 +153,53 @@ class EvaluationRunnerTest(unittest.TestCase):
             self.assertEqual(report["baseline"]["unknown"], 1)
             self.assertEqual(report["candidate"]["failed"], 1)
             self.assertEqual(report["comparison"], "UNVERIFIABLE")
+
+    def test_zero_exit_worker_error_skips_checks_and_is_unverifiable(self) -> None:
+        class Unavailable:
+            def review_command(self, prompt):
+                stream = "sys.stderr" if "Candidate package directory:" in prompt else "sys.stdout"
+                error = '{"type":"error","message":"model unavailable"}'
+                return [sys.executable, "-c", f"import sys; print({error!r}, file={stream})"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = LearningEngine(root / "store")
+            revision = self.package_revision(engine)
+            case = self.package_case(root)
+            marker = root / "check-called"
+            case["check"] = [
+                sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker),
+            ]
+            report = EvaluationRunner(engine, Unavailable(), True).run(revision["revision_id"], [case])
+            self.assertFalse(marker.exists())
+            for side in ("baseline", "candidate"):
+                self.assertEqual(report["cases"][0][side], {"status": "unknown", "error": "worker_reported_error"})
+            self.assertEqual(report["comparison"], "UNVERIFIABLE")
+
+    def test_terminal_worker_error_formats(self) -> None:
+        for output in (
+            '{"error": {"message": "model unavailable"}}',
+            '{\n  "type": "error"\n}',
+            '{"type":"turn.started"}\n{"type":"turn.failed"}',
+            '{"type":"result","subtype":"error_during_execution","is_error":true}',
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(_worker_status(output), "error")
+        for output in (
+            '{"type":"error"}\n{"type":"turn.completed"}',
+            '{"type":"result","is_error":false,"result":"handled an error"}',
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(_worker_status(output), "ok")
+        for output in (
+            "Fixed an error in the input.",
+            '{"status":"failed","case_count":2}',
+            '{"error":"bad input","row":7}',
+            '{"type":"text","part":{"text":"model unavailable"}}',
+            '{"error": null}',
+        ):
+            with self.subTest(output=output):
+                self.assertIsNone(_worker_status(output))
 
     def test_only_paired_results_contribute_to_comparison(self) -> None:
         cases = [

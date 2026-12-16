@@ -63,10 +63,14 @@ def clip(text: str, limit: int) -> str:
     return text[:limit] + f"…[+{len(text) - limit} chars]"
 
 
+class TruncatedLogError(ValueError):
+    """A saved byte offset no longer fits the source log."""
+
+
 def read_complete_chunk(path: Path, offset: int) -> tuple[bytes, int]:
     size = path.stat().st_size
     if offset > size:
-        raise ValueError(f"cursor {offset} exceeds truncated file size {size}: {path}")
+        raise TruncatedLogError(f"cursor {offset} exceeds truncated file size {size}: {path}")
     if offset == size:
         return b"", offset
     with path.open("rb") as handle:
@@ -81,7 +85,7 @@ def read_complete_chunk(path: Path, offset: int) -> tuple[bytes, int]:
 
 
 def decode_records(chunk: bytes):
-    for raw in chunk.decode("utf-8", errors="replace").splitlines():
+    for raw in chunk.decode("utf-8", errors="replace").split("\n"):
         if not raw.strip():
             continue
         try:
