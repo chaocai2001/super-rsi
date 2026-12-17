@@ -34,6 +34,8 @@ jobs:
           test "$(super-rsi --version)" = 0.8.0
       - name: Test on Ubuntu
         run: |
+          # Default-root tests use temporary roots. Override tests set their own environment.
+          unset XDG_CONFIG_HOME KIMI_CODE_HOME CLAUDE_CONFIG_DIR
           # The five launchd tests require macOS and passed in the local 326-test run.
           python -m pytest tests -q --junitxml="$RUNNER_TEMP/tests.xml" -k 'not launchd and not test_claude_setup_schedules_log_learning and not test_setup_installs_skills_and_previews_scheduler_without_global_changes'
           bash -n install.sh
