@@ -1,266 +1,268 @@
 # Super-RSI
 
-跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
+**English** | [简体中文](README.zh-CN.md)
 
-当前版本：**0.8.0**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+A cross-harness experiential learning system for agents: it distills lessons from real task logs, validates them on similar tasks, and optionally publishes reliable lessons as portable, rollback-capable Agent Skills.
 
-0.8.0 为四个客户端增加 `inject` 任务召回、反馈覆盖统计和只读相似经验检查。评审会收到完整规则与适用范围，重试同一任务时保留首次召回时间。现有 0.7.x 数据库无需迁移。
+Current version: **0.8.0**. See the [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0) for downloads and [CHANGELOG.md](CHANGELOG.md) for version changes.
 
-可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
+Version 0.8.0 adds task-based recall through `inject`, feedback coverage statistics, and read-only similarity checks for all four clients. Reviewers receive complete rules and their applicability scopes. Retrying the same task preserves the original recall time. Existing 0.7.x databases require no migration.
 
-## 日志 → Lesson → Skill：一分钟看懂
+Think of it as a learner that reflects on its work: **have an experience → distill a lesson → apply it again → revise it from feedback → turn it into a guide**. This analogy is only an aid to understanding: the system improves behavior through external records and Skills; it does not train models or modify weights.
 
-| 名称 | 类比人类学习 | 在程序中是什么 |
+## Logs → Lessons → Skills in One Minute
+
+| Name | Human learning analogy | What it is in the program |
 |---|---|---|
-| 日志 | 今天的经历 | Kimi、Codex、Claude Code、OpenCode 的对话、工具调用、测试结果等原始材料 |
-| `Lesson` | “下次遇到这种情况，可以这样做” | 带适用边界的规则：`statement`、`scope.when/not_when`、项目、能力要求和可信状态 |
-| `UsageRecord` | 每次练习与反馈的记录 | 关联 Lesson 和 session/task，保存召回时间、结果、来源与摘要 |
-| Skill | 练熟后整理的操作指南 | `SKILL.md` 及可选脚本、参考资料；保留来源 Lesson 和发布版本，可导出给不同 harness |
+| Logs | Today's experiences | Raw material such as conversations, tool calls, and test results from Kimi, Codex, Claude Code, and OpenCode |
+| `Lesson` | "Next time this happens, I can do this" | A rule with applicability boundaries: `statement`, `scope.when/not_when`, project, required capabilities, and trust status |
+| `UsageRecord` | A record of each practice session and its feedback | Links a Lesson to a session/task and stores recall time, outcome, source, and summary |
+| Skill | A guide written after repeated practice | `SKILL.md` plus optional scripts and references; retains the source Lesson and publication revision and can be exported to different harnesses |
 
-学习业务对象只有 **Lesson + UsageRecord**；日志队列、处理进度和 Skill 发布版本另作为运行与发布数据保存。
+The only learning business objects are **Lesson + UsageRecord**. Log queues, processing progress, and Skill publication revisions are stored separately as operational and publication data.
 
 ```mermaid
 flowchart TD
-    H["Harness 日志<br/>Kimi / Codex / Claude Code / OpenCode 的任务经历"]
-    R["LLM 复盘<br/>提炼规则和适用边界"]
-    P["Lesson：provisional<br/>待验证的经验"]
-    V["后续独立任务中召回、实践<br/>追加 UsageRecord，保留每次反馈"]
-    E{"代码核验<br/>外部证据与规则状态"}
-    S["Lesson：stable<br/>已满足外部证据要求"]
-    Q["Lesson：quarantined<br/>立即隔离，停止召回"]
-    F["修订规则或收窄 scope<br/>LLM 自动建议 / 人工 revise"]
-    N["旧 Lesson 归档，创建新版 provisional<br/>replaces_lesson_id 关联旧版"]
-    X["Lesson：archived<br/>停止召回，保留完整历史"]
-    D["生成 Skill 候选<br/>draft"]
-    A["人工审批、发布与导出<br/>含脚本的候选先评测"]
-    K["Skill<br/>可供 Harness 加载的操作指南"]
+    H["Harness logs<br/>Task experiences from Kimi / Codex / Claude Code / OpenCode"]
+    R["LLM review<br/>Distills rules and applicability boundaries"]
+    P["Lesson: provisional<br/>Experience awaiting validation"]
+    V["Recalled and applied in later independent tasks<br/>UsageRecords appended; every feedback item retained"]
+    E{"Code verification<br/>External evidence and rule status"}
+    S["Lesson: stable<br/>External evidence requirements met"]
+    Q["Lesson: quarantined<br/>Immediately isolated; recall stopped"]
+    F["Revise the rule or narrow its scope<br/>Automatic LLM suggestion / manual revise"]
+    N["Archive the old Lesson and create a new provisional one<br/>replaces_lesson_id links the old revision"]
+    X["Lesson: archived<br/>Recall stopped; complete history retained"]
+    D["Generate a Skill candidate<br/>draft"]
+    A["Human approval, publication, and export<br/>Candidates containing scripts are evaluated first"]
+    K["Skill<br/>An operational guide that harnesses can load"]
     H --> R --> P --> V --> E
-    E -->|证据达标| S
+    E -->|Evidence requirements met| S
     S --> D --> A --> K
-    E -->|证据不足，继续积累| V
-    S -->|后续任务继续检验| V
-    E -->|未解决的外部 harmed| Q
+    E -->|Insufficient evidence; keep collecting| V
+    S -->|Further tasks continue validation| V
+    E -->|Unresolved external harmed| Q
     Q --> F
-    F -->|替代建议通过校验| N
-    N -->|新版重新验证，旧证据不转移| V
-    F -->|失败或暂无法判断，保持隔离| Q
-    F -->|确认无法修复| X
-    E -->|连续三个独立 session 的外部 no_effect| X
+    F -->|Replacement passes validation| N
+    N -->|New revision revalidated; old evidence not transferred| V
+    F -->|Failure or uncertain outcome; remain isolated| Q
+    F -->|Confirmed unrepairable| X
+    E -->|External no_effect across three consecutive independent sessions| X
 ```
 
-主线从 Harness 日志走向 Skill，中间根据反馈持续验证、隔离和修订 Lesson。修订创建新版本，旧版归档，新版重新验证；失败时保持隔离，按重试限额处理。`no_effect` 归档还要求窗口内没有 `helped`。关联旧规则的 Skill 会按保护条件停用，详见下方生命周期。
+The main flow runs from harness logs to Skills, with Lessons continuously validated, quarantined, and revised based on feedback. Revision creates a new version: the old version is archived and the new one is validated again. Failed revisions remain quarantined and are handled according to retry limits. Archiving for `no_effect` also requires no `helped` result within the window. Skills associated with old rules are deactivated when protection conditions allow; see the lifecycle details below.
 
-主线分为三步：
+The main flow has three steps:
 
-1. **从经历提炼经验。** 后台读取结束或静默的会话，LLM 判断是否有值得复用的做法，生成带 scope 的 Lesson，同时记录这次观察。每条日志不一定都会产生规则。
-2. **通过实践验证经验。** Agent 在新任务开始前调用 `inject`，取回相关规则并记录召回；任务后的日志评审再追加“有帮助、有害、无效果或未知”的反馈。只有外部证据达标，Lesson 才成为 stable。
-3. **把可靠经验整理成 Skill。** stable Lesson 可以生成候选，经过人工审批后发布和导出。Lesson 本身已可召回使用，发布 Skill 是可选步骤。
+1. **Distill experience from events.** In the background, the system reads ended or idle sessions. An LLM determines whether a reusable practice can be distilled, creates a Lesson with a scope, and records the observation. Not every log produces a rule.
+2. **Validate experience through practice.** Before a new task, the agent calls `inject` to retrieve relevant rules and record the recall. A later log review appends feedback: helped, harmed, no effect, or unknown. A Lesson becomes stable only after the external evidence requirements are met.
+3. **Turn reliable experience into a Skill.** A stable Lesson can generate a candidate that is published and exported after human approval. Lessons can already be recalled and used on their own; publishing a Skill is optional.
 
-**LLM 负责理解和提出建议，代码负责记账与执行门控。** LLM 读取日志、判断旧规则的使用结果，也为隔离规则提出修订；关键词召回、身份与时间校验、状态计算和发布检查由确定性代码完成。LLM 不能直接指定 stable 或批准 Skill。
+**The LLM understands and proposes; code keeps the records and enforces the gates.** The LLM reads logs, judges the outcomes of previous rules, and proposes revisions for quarantined rules. Keyword recall, identity and timestamp validation, status calculation, and publication checks are performed by deterministic code. The LLM cannot directly mark a rule stable or approve a Skill.
 
-例如，一次测试显示“命令成功退出，但收集了 0 个测试”，系统可以总结：**验证测试时，应同时检查退出码和测试收集数量**，并限定“项目预期包含测试时适用”。这只是待验证经验；后续独立会话在任务前召回它，实际发现了漏测问题，外部证据达标后才成为 stable，再可整理为测试验证 Skill。若后续外部结果表明它在某类任务中有害，就隔离旧规则，并尝试收窄 scope。
+For example, if a test run shows that "the command exited successfully but collected zero tests," the system can distill this lesson: **when verifying tests, check both the exit code and the number of tests collected**, scoped to projects expected to contain tests. This begins as an unvalidated lesson. A later independent session recalls it before a task and actually catches missing tests; only after sufficient external evidence does it become stable and eligible to become a test-verification Skill. If later external evidence shows that it harms a particular class of task, the old rule is quarantined and the system attempts to narrow its scope.
 
-## 关键对象的生命周期
+## Lifecycle of Key Objects
 
-### 日志：经历如何进入学习流程
+### Logs: How Experiences Enter Learning
 
-日志经过“增量收集 → 等待会话结束或静默 → 待评审 → 已评审”。SessionEnd 钩子、OpenCode `session.idle` 插件和定时任务走同一处理路径；重复运行不会重复计入同一日志。评审失败时保留待处理状态，下一轮直接重试，不设置冷却期。
+Logs move through **incremental collection → waiting for the session to end or become idle → pending review → reviewed**. SessionEnd hooks, the OpenCode `session.idle` plugin, and scheduled jobs all use the same processing path. Repeated runs do not count the same log twice. Failed reviews remain pending and are retried directly on the next run without a cooldown.
 
-同步按解析后的绝对路径记录游标。旧 JSONL 路径能定位到同一文件、来源、会话和工作区时，沿用已有进度和评审记录。OpenCode 数据库读取失败时，`auto` 报告路径和错误并返回 `degraded`，其余来源继续处理。
+Synchronization records cursors by resolved absolute path. When an old JSONL path resolves to the same file, source, session, and workspace, existing progress and review records are reused. If reading the OpenCode database fails, `auto` reports the path and error and returns `degraded`, while other sources continue to be processed.
 
-内部评审、修订会话使用 `super-rsi review` 前缀；创建专门用于学习调度的会话时，其第一条任务消息应以 `super-rsi learning` 加空白开头。收集会去除开头的上下文包装并保留同一消息中后接的任务正文，尚未写出完整任务消息的日志暂缓处理；旧积压在评审前也会复查，内部片段标记为已处理并在 `skipped` 中报告，不生成 Lesson 或 UsageRecord。原始日志存在时以完整会话的首条任务消息为准；日志缺失时按偏移顺序查找数据库已保存的首条任务，避免误判后续增量片段。
+Internal review and revision sessions use the `super-rsi review` prefix. When creating a session dedicated to learning orchestration, its first task message must begin with `super-rsi learning` followed by whitespace. Collection strips the leading context wrapper and retains the task body that follows in the same message. Logs that have not yet written a complete task message are deferred. Old backlog items are checked again before review; internal fragments are marked processed and reported under `skipped`, without generating Lessons or UsageRecords. When the raw log exists, the first task message of the complete session is authoritative. When the log is missing, the first task saved in the database is located in offset order to avoid mistaking a later incremental fragment for the first task.
 
-即使首条消息没有专用前缀，会话中实际通过终端工具调用 `super-rsi auto` 也会使整个会话退出学习，包括此前尚未评审的片段。检测覆盖直接命令、绝对路径、Python 模块入口及 Codex 的 JavaScript 终端包装调用；用户或助手讨论命令、打印示例、工具输出中的命令文本都不会触发排除。日志片段在工具参数被截断前保存 `runs_auto` 标记，日志缺失时结合所有已保存片段复查。无法静态识别的动态调用仍应使用专用学习会话前缀。
+Even without a dedicated prefix on the first message, actually invoking `super-rsi auto` through a terminal tool anywhere in a session excludes the entire session from learning, including previously unreviewed fragments. Detection covers direct commands, absolute paths, Python module entry points, and Codex JavaScript terminal wrapper calls. Users or assistants discussing a command, printing examples, or showing command text in tool output does not trigger exclusion. Log fragments save a `runs_auto` flag before tool arguments can be truncated; when logs are missing, all saved fragments are checked together. Dynamic invocations that cannot be identified statically should still use the dedicated learning-session prefix.
 
-评审和修订子进程继承 `SUPER_RSI_WORKER=1`，其 SessionEnd 钩子及嵌套 `auto` 调用直接退出，避免递归启动学习。Codex 继续使用 `--ephemeral`。这些保护不需要会话黑名单或数据库结构变更。
+Review and revision subprocesses inherit `SUPER_RSI_WORKER=1`; their SessionEnd hooks and nested `auto` calls exit immediately to prevent recursive learning. Codex continues to use `--ephemeral`. These protections require neither a session blocklist nor a database schema change.
 
-Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 和 OpenCode 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
+Super-RSI also excludes distillation sessions initiated by [super-memory](https://github.com/chaocai2001/super-memory), recognizing the `super-memory digest` prefix and historical Chinese worker prompts. Derived sessions in Codex and OpenCode are excluded as well when their parent relationship can be established from logs. Log collection and backlog rechecks use the same rules. Ordinary discussion, quotations, or later messages mentioning these prompts do not trigger exclusion. Super-RSI filters super-memory sessions independently and never calls its CLI; super-memory's own exclusion rules handle filtering in the opposite direction.
 
-### Lesson：经验如何获得、失去信任
+### Lessons: How Experience Gains and Loses Trust
 
 ```mermaid
 stateDiagram-v2
-    [*] --> provisional: 从日志提出规则
-    provisional --> stable: 外部证据达标
-    provisional --> quarantined: 未解决的外部 harmed
-    stable --> quarantined: 未解决的外部 harmed
-    provisional --> archived: 持续无用或人工停用
-    stable --> archived: 持续无用或人工停用
-    quarantined --> archived: 修订成功、无法修复或人工停用
-    quarantined --> quarantined: 修订失败或暂无法判断，保留隔离
+    [*] --> provisional: Rule distilled from logs
+    provisional --> stable: External evidence requirements met
+    provisional --> quarantined: Unresolved external harmed
+    stable --> quarantined: Unresolved external harmed
+    provisional --> archived: Persistently ineffective or manually deactivated
+    stable --> archived: Persistently ineffective or manually deactivated
+    quarantined --> archived: Revised successfully, unrepairable, or manually deactivated
+    quarantined --> quarantined: Revision failed or uncertain; remain isolated
 ```
 
-| 状态 | 含义 | 默认召回 |
+| Status | Meaning | Included in default recall |
 |---|---|---|
-| `provisional` | 提出的假设，仍需验证 | 可以，以待验证规则返回 |
-| `stable` | 满足外部证据要求的可靠经验 | 可以，以已验证规则返回 |
-| `quarantined` | 已有有害反例，停止使用并等待修订 | 不返回 |
-| `archived` | 已被替代、确认无法修复、持续无用或人工停用 | 不返回，保留历史 |
+| `provisional` | A proposed hypothesis that still needs validation | Yes, returned as an unvalidated rule |
+| `stable` | Reliable experience that meets external evidence requirements | Yes, returned as a verified rule |
+| `quarantined` | A harmful counterexample exists; stop using it and await revision | No |
+| `archived` | Replaced, confirmed unrepairable, persistently ineffective, or manually deactivated | No; history is retained |
 
-stable 必须同时满足：
+A stable Lesson must meet all of these requirements:
 
-1. 至少两个不同 session 的 `tool/test/user` 来源记录支持规则，结果为 `observed` 或 `helped`。
-2. 至少一次真实召回得到外部 `helped`。日志评审用带时区的结果时间核验 `规则创建 ≤ 召回 ≤ 结果 ≤ 日志收集`。同一日志有多次结果时，评审可以用 `evidence_turn` 指明支持结论的消息。公开副本继承的证据沿用来源规则的创建时间。
-3. 没有未解决的外部 `harmed` 反例。
+1. At least two different sessions have `tool/test/user` source records supporting the rule, with an outcome of `observed` or `helped`.
+2. At least one actual recall received external `helped` feedback. Log review uses timezone-aware outcome timestamps to verify `rule creation ≤ recall ≤ outcome ≤ log collection`. When one log contains multiple outcomes, the reviewer can use `evidence_turn` to identify the message supporting the conclusion. Evidence inherited by a public copy retains the source rule's creation time.
+3. There is no unresolved external `harmed` counterexample.
 
-同一 session 的多个日志片段只算一次支持；私有规则在其他项目中的 `observed` 不参与稳定化。模型自评与未知结果可以记录，但不能支撑 stable；LLM 对摘要和因果关系的判断仍可能出错，字段校验不等于独立验证其真实性。
+Multiple log fragments from the same session count as only one supporting session. An `observed` result for a private rule in another project does not contribute to stabilization. Model self-assessments and unknown outcomes can be recorded but cannot support stable status. The LLM's judgments about summaries and causality can still be wrong; field validation is not independent verification that those judgments are true.
 
-日志评审中新 Lesson 的外部 `observed` 必须用 `lesson.evidence_turn` 引用具体消息（从 1 开始）。`tool/test` 引用工具输出，`user` 引用用户消息。消息需有内容，时间带时区且不晚于日志收集。无有效引用的外部观察按 `unknown` 保存，历史记录不回写。
+For a new Lesson in log review, an external `observed` result must use `lesson.evidence_turn` to reference a specific message, numbered from 1. `tool/test` references tool output, while `user` references a user message. The message must be non-empty and have a timezone-aware timestamp no later than log collection. External observations without a valid reference are stored as `unknown`; historical records are not rewritten.
 
-“持续无用”指最近三个独立 session 的外部结果连续为 `no_effect`，且窗口内没有 `helped`。**修订成功会创建新 Lesson，旧版归档。** 新版通过 `replaces_lesson_id` 关联旧版，从 provisional 重新验证；旧反例和证据完整保留，也不会转移给新版。隔离、归档不会因后来的 helped 自动恢复。详见[隔离、自动修订与归档](#隔离自动修订与归档)。
+"Persistently ineffective" means the external outcomes from the most recent three independent sessions are consecutively `no_effect`, with no `helped` in that window. **A successful revision creates a new Lesson and archives the old one.** The new Lesson links to the old one through `replaces_lesson_id` and restarts validation as provisional. Old counterexamples and evidence are fully retained and are not transferred to the new Lesson. Quarantine and archiving are not automatically reversed by later helped feedback. See [Quarantine, Automatic Revision, and Archiving](#quarantine-automatic-revision-and-archiving).
 
-### UsageRecord：反馈追加，历史不覆盖
+### UsageRecords: Feedback Is Appended, Never Overwritten
 
-UsageRecord 的 `result` 描述一次召回或反馈，**后续结果另写新记录，历史不覆盖**：
+A UsageRecord's `result` describes one recall or feedback event. **Later outcomes are written as new records; history is never overwritten.**
 
-| result | 含义 |
+| result | Meaning |
 |---|---|
-| `observed` | 从这次经历提炼出或再次观察到规则；不要求原任务成功 |
-| `recalled` | 任务前取回了规则；不代表实际使用或有效 |
-| `helped` | 评审认为规则帮助了任务 |
-| `harmed` | 评审认为规则导致了问题 |
-| `no_effect` | 评审认为规则没有产生效果 |
-| `unknown` | 无法判断效果 |
+| `observed` | The rule was distilled from, or observed again in, this experience; the original task need not have succeeded |
+| `recalled` | The rule was retrieved before a task; this does not mean it was actually used or effective |
+| `helped` | The reviewer determined that the rule helped the task |
+| `harmed` | The reviewer determined that the rule caused a problem |
+| `no_effect` | The reviewer determined that the rule had no effect |
+| `unknown` | The effect could not be determined |
 
-新规则首先附带 `observed`；携带任务上下文的召回追加 `recalled`；事后评审另追加结果，通过 `recall_id` 指向真实召回记录。来源 `tool/test/user` 与 `self_assessment/unknown` 分开保存，前者才可作为稳定化、隔离和无用归档的证据。单纯召回、未知结果或长期未使用都不证明 Lesson 无用。
+A new rule first receives an `observed` record. A recall with task context appends `recalled`; later review appends another outcome and uses `recall_id` to point to the actual recall record. Sources `tool/test/user` are stored separately from `self_assessment/unknown`; only the former can serve as evidence for stabilization, quarantine, or archiving for ineffectiveness. Recall alone, an unknown outcome, or a long period without use does not prove that a Lesson is ineffective.
 
-### Skill：可靠经验如何成为操作指南
+### Skills: How Reliable Experience Becomes a Guide
 
-Skill 走“stable Lesson → `draft` 候选 → 必要的 `evaluate` 评测 → 人工 `approve` 发布 → `export` 导出 → harness 按需加载”。**stable 不会自动发布 Skill**；替代规则也需要重新验证、生成候选和审批，不自动改写已批准版本。
+A Skill follows **stable Lesson → `draft` candidate → necessary `evaluate` assessment → human `approve` publication → `export` → on-demand harness loading**. **A stable Lesson does not automatically publish a Skill.** Replacement rules must also be revalidated and go through candidate generation and approval; approved revisions are not automatically rewritten.
 
-已发布版本可回滚。Skill 不按发布时间或未记录使用的天数自动淘汰；停用依据关联规则的证据状态。关联 Lesson 被隔离或归档时，后台停用未修改的管理副本，并阻止旧候选获批；手工修改、锁定或 pinned 的文件保留并报告。停用影响后续加载，不能撤回已进入会话上下文的内容。详见[发布 Skill](#可选发布-skill)。
+Published revisions can be rolled back. Skills are not retired based on publication age or days without recorded use; deactivation is based on the evidence status of associated rules. When an associated Lesson is quarantined or archived, the background process deactivates unmodified managed copies and prevents old candidates from being approved. Manually modified, locked, or pinned files are preserved and reported. Deactivation affects future loading and cannot retract content that has already entered a session context. See [Optional: Publishing Skills](#optional-publishing-skills).
 
-## 安装
+## Installation
 
-需要 Python 3.11+，运行时只使用标准库，包括 `sqlite3`。不需要向量数据库、常驻服务或额外 LLM API key。
+Python 3.11+ is required. Runtime uses only the standard library, including `sqlite3`. No vector database, resident service, or additional LLM API key is needed.
 
 ```bash
 ./install.sh
 ```
 
-安装程序会创建 `.venv`、检测本地 harness、安装 Super-RSI 元 Skill，为 Kimi、Codex、Claude Code 安装 SessionEnd 钩子，为 OpenCode 安装 `session.idle` 插件，并配置 macOS launchd 任务。
+The installer creates `.venv`, detects local harnesses, installs the Super-RSI meta-Skill, installs SessionEnd hooks for Kimi, Codex, and Claude Code, installs the `session.idle` plugin for OpenCode, and configures a macOS launchd job.
 
-交给 Agent 安装时，请让它遵循 [QUICKSTART.md 的 Agent 安装流程](QUICKSTART.md#agent-安装流程)：检查本地 CLI 与当前生效的模型/服务配置，用合成日志验证 Kimi、Codex、Claude Code、OpenCode 的评审能力，再自动生成带 `--reviewer` 和 `--fallback-reviewer` 的安装命令。主工具优先沿用用户指定或已有设置；首次安装从探测通过的候选中选择，优先当前 Agent 所属的受支持工具，否则按 Codex、Kimi、Claude、OpenCode 排序，其余通过的工具作为备用。仅有一个通过时不配置备用，没有通过时先安装 CLI 和 Skill。
+When delegating installation to an agent, ask it to follow the [Agent installation workflow in QUICKSTART.md](QUICKSTART.md#agent-installation-workflow): inspect local CLIs and the currently effective model/service configuration, use synthetic logs to verify review capability for Kimi, Codex, Claude Code, and OpenCode, and then automatically generate an installation command with `--reviewer` and `--fallback-reviewer`. The primary reviewer should preserve a user-specified or existing choice where possible. On first installation, choose from candidates that pass probing, preferring the supported tool used by the current agent, otherwise following the order Codex, Kimi, Claude, OpenCode. Other working tools become fallbacks. If only one passes, no fallback is configured; if none passes, install only the CLI and Skill.
 
-Agent 只提取非敏感配置元信息，认证由各 CLI 自行读取；探测不使用真实任务日志、不写生产学习数据。四种 harness 均可安装 Skill、读取日志和加入评审列表。直接运行 `./install.sh` 仍沿用已有设置或各来源原有评审方式；根据探测结果生成参数由安装 Agent 完成。
+The agent extracts only non-sensitive configuration metadata; authentication remains the responsibility of each CLI. Probes do not use real task logs or write production learning data. All four harnesses can have the Skill installed, have logs read, and be included in the reviewer list. Running `./install.sh` directly still preserves existing settings or each source's original review method; generating options from probe results is the installing agent's responsibility.
 
-让 Codex 统一评审四种 harness 的任务日志，可以在安装或更新时指定：
+To have Codex review task logs from all four harnesses, specify this during installation or update:
 
 ```bash
 ./install.sh --force --reviewer codex
 ```
 
-`--reviewer` 可选 `kimi`、`codex`、`claude` 或 `opencode`，设置保存在 `~/.super-rsi/setup.json`，供定时学习和会话结束处理使用。重新安装时省略该参数会保留已有选择；没有保存的选择时，继续由各日志来源使用原有评审方式。
+`--reviewer` accepts `kimi`, `codex`, `claude`, or `opencode`. The setting is saved in `~/.super-rsi/setup.json` for scheduled learning and session-end processing. Omitting this option during reinstallation preserves the existing choice. If no choice has been saved, each log source continues to use its original review method.
 
-也可以配置备用评审者，例如优先 Codex、不可用时尝试 Kimi：
+You can also configure fallback reviewers, such as trying Codex first and Kimi if Codex is unavailable:
 
 ```bash
 ./install.sh --force --reviewer codex --fallback-reviewer kimi
 ```
 
-`--fallback-reviewer` 可以重复，按配置顺序去重后尝试，保存为 `setup.json` 中的 `fallback_reviewers`。默认空列表，保持原有行为；重新安装时省略该参数会保留已有配置。`--no-failover` 清除备用选择，不能与 `--fallback-reviewer` 同时使用。评审调用沿用各本地 CLI 的模型和凭证配置。
+`--fallback-reviewer` can be repeated. Reviewers are deduplicated and tried in configuration order, then saved as `fallback_reviewers` in `setup.json`. The default is an empty list, preserving the original behavior. Omitting the option during reinstallation preserves the existing configuration. `--no-failover` clears fallback choices and cannot be combined with `--fallback-reviewer`. Review calls use each local CLI's model and credential configuration.
 
-只安装 CLI、不启用自动化：
+To install only the CLI without enabling automation:
 
 ```bash
 ./install.sh --no-auto
 ```
 
-预览自动安装：
+To preview automatic installation:
 
 ```bash
 ./install.sh --dry-run
 ```
 
-Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会绕过这项安全检查。OpenCode 钩子安装为全局 `plugins/super-rsi.js`，不修改其他插件。非 macOS 环境可由 agent 使用 systemd user timer 或用户 cron。
+New Codex hooks must be inspected and trusted by the user in `/hooks`; the installer does not bypass this security check. The OpenCode hook is installed globally as `plugins/super-rsi.js` without modifying other plugins. On non-macOS systems, an agent can use a systemd user timer or user cron.
 
-## 日常使用
+## Everyday Use
 
-正常向 agent 交代任务即可。需要立即学习时：
+Give tasks to your agent as usual. To trigger learning immediately:
 
 ```bash
 .venv/bin/super-rsi auto
 ```
 
-只在本次运行中改用 Codex 评审：
+To use Codex for review only during this run:
 
 ```bash
 .venv/bin/super-rsi auto --reviewer codex
 ```
 
-本次覆盖不会更改保存的选择。`--source` 控制收集哪些来源的日志，`--reviewer` 控制由谁评审；使用 Codex 评审不会将 Kimi 日志改记为 Codex，UsageRecord 的 harness、项目和会话仍来自原始日志。
+This override does not change the saved choice. `--source` controls which log sources are collected; `--reviewer` controls who reviews them. Using Codex for review does not relabel Kimi logs as Codex: UsageRecord harness, project, and session values still come from the original logs.
 
-`auto` 也接受重复的 `--fallback-reviewer`，用于本次运行的备用选择。仅在本次关闭故障切换：
+`auto` also accepts repeated `--fallback-reviewer` options for this run only. To disable failover only for this run:
 
 ```bash
 .venv/bin/super-rsi auto --no-failover
 ```
 
-每条日志先由主评审者处理。CLI 无法启动、退出码非零、超时或返回无效 JSON 时，同一评审者最多尝试三次：第一次、第二次失败后分别等待 5 分钟、15 分钟，第三次失败后立即切换备用。会话身份或证据校验失败仍直接报告，不触发重试或切换。`--timeout-seconds` 是每条日志所有尝试共享的总执行预算，退避等待不计入该预算。
+The primary reviewer processes each log first. If the CLI cannot start, exits nonzero, times out, or returns invalid JSON, the same reviewer is attempted at most three times: after the first and second failures it waits 5 minutes and 15 minutes respectively, and after the third failure it switches immediately to a fallback. Session identity or evidence validation failures are still reported directly and trigger neither retries nor failover. `--timeout-seconds` is the total execution budget shared by all attempts for a log; backoff waits do not count against it.
 
-备用评审成功时，该日志只标记一次已评审，记录实际评审者和完整尝试过程；成功切换本身不计为批次失败。全部不可用时，日志保持待评审，下一轮直接重试且不设置冷却。可通过 `SUPER_RSI_RETRY_BACKOFF_SECONDS=300,900` 调整退避。备用配置不代表备用 CLI 当前可用。
+When a fallback succeeds, the log is marked reviewed only once, and the actual reviewer and complete attempt history are recorded. A successful failover does not itself count as a batch failure. If all reviewers are unavailable, the log remains pending and is retried directly on the next run without a cooldown. Set `SUPER_RSI_RETRY_BACKOFF_SECONDS=300,900` to adjust backoff. A configured fallback does not guarantee that its CLI is currently available.
 
-预览本轮同步和待评审数量：
+To preview synchronization and pending-review counts for this run:
 
 ```bash
 .venv/bin/super-rsi auto --dry-run
 ```
 
-预览使用临时数据库快照，不推进真实游标、不调用评审者，也不整理 Skill 或发送通知。`backoff` 为兼容输出保留，当前始终为 0；因本轮数量限制而延后的记录不计入其中。
+The preview uses a temporary database snapshot. It does not advance real cursors, invoke reviewers, organize Skills, or send notifications. `backoff` is retained for output compatibility and is currently always 0; records deferred by this run's count limit are not included.
 
-查看真正需要注意的事项：
+To see items that genuinely need attention:
 
 ```bash
 .venv/bin/super-rsi next
 ```
 
-检查接入状态：
+To check integration status:
 
 ```bash
 .venv/bin/super-rsi doctor
 ```
 
-定时任务每 5 分钟检查一次，默认只评审已静默 10 分钟的会话。SessionEnd 钩子会立即后台处理刚结束的会话，OpenCode 插件在会话空闲时触发同一入口。重复同步和评审由 SQLite 唯一约束保证幂等，失败评审在下一轮直接重试，不设置冷却期。
+The scheduled job checks every 5 minutes and by default reviews only sessions that have been idle for 10 minutes. SessionEnd hooks immediately process just-ended sessions in the background, and the OpenCode plugin triggers the same entry point when a session becomes idle. SQLite unique constraints make repeated synchronization and review idempotent. Failed reviews are retried directly on the next run without a cooldown.
 
-自动安装默认启用 macOS 系统通知：评审失败、stable Lesson 可生成候选或候选等待评测/批准时主动提醒。相同事项不会重复通知，事项消失后再出现会重新提醒；通知失败不会中断学习。首次使用时需允许系统通知权限。可通过 `./install.sh --no-notify` 关闭。
+Automatic installation enables macOS system notifications by default for review failures, stable Lessons eligible for candidate generation, and candidates awaiting evaluation or approval. The same item is not notified repeatedly; if it disappears and later reappears, a new notification is sent. Notification failures do not interrupt learning. Allow system notification permission on first use. Disable notifications with `./install.sh --no-notify`.
 
-## 召回经验
+## Recalling Experience
 
-### 日常任务用 inject
+### Use inject for Everyday Tasks
 
-Codex、Claude Code、Kimi、OpenCode 使用同一个入口。下例在 Codex 里执行。其他客户端将 `--harness` 换为 `claude`、`kimi` 或 `opencode`，并使用该客户端的真实会话。
+Codex, Claude Code, Kimi, and OpenCode use the same entry point. The following example runs in Codex. For other clients, change `--harness` to `claude`, `kimi`, or `opencode` and use that client's real session.
 
 ```bash
-super-rsi inject "修复后台任务" "worker repaired backoff" --harness codex --task-id verify-worker-01 --capability test
+super-rsi inject "fix background task" "worker repaired backoff" --harness codex --task-id verify-worker-01 --capability test
 super-rsi doctor --check-recall
 super-rsi status
 super-rsi duplicates --project "$PWD" --limit 5
 ```
 
-每个独立任务用一个新的 `--task-id`，重试沿用。可显式传入 `--session-id` 和日志中的 `--project`，也可由启动器成对传入 `SUPER_RSI_HARNESS` 与 `SUPER_RSI_SESSION_ID`。客户端环境变量仅在实际存在时使用。可用名称为 `CODEX_THREAD_ID`、`CLAUDE_CODE_SESSION_ID`、`KIMI_SESSION_ID`、`OPENCODE_SESSION_ID`。部分版本不会导出这些变量。请勿猜测最近的会话。原生日志和已采集记录提供项目目录，冲突时停止写入。无可核实的项目时，仅显式提供完整身份和项目才能记账。
+Use a new `--task-id` for each independent task and retain it for retries. You can explicitly pass `--session-id` and the `--project` recorded in logs, or a launcher can provide `SUPER_RSI_HARNESS` and `SUPER_RSI_SESSION_ID` as a pair. Client environment variables are used only when they actually exist. Supported names are `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `KIMI_SESSION_ID`, and `OPENCODE_SESSION_ID`. Some versions do not export these variables. Never guess the most recent session. Native logs and collected records provide the project directory; writing stops if there is a conflict. Without a verifiable project, accounting is possible only when complete identity and project details are explicitly provided.
 
-| 返回值 | 如何处理 |
+| Return value | How to handle it |
 | --- | --- |
-| `tracked` | 正式库按客户端、项目、会话、任务、经验去重。检查 matched、new_records 和 existing_records。命中为零不写使用记录 |
-| `read_only` | 查看 reason。缺少任务或身份、无法写库时仍可查询已有数据，正式库不会收到反馈依据 |
-| `skipped` | 内部工作进程跳过召回 |
-| `error` 字段 | 库不可读、格式错误或身份冲突，退出码 2。排查后再试 |
+| `tracked` | The production database deduplicates by client, project, session, task, and lesson. Inspect matched, new_records, and existing_records. Zero matches write no usage record |
+| `read_only` | Inspect reason. Existing data can still be queried when task or identity information is missing or the database is unwritable, but the production database receives no feedback evidence |
+| `skipped` | An internal worker skipped recall |
+| `error` field | The database is unreadable or malformed, or identity conflicts; exits with status 2. Diagnose before retrying |
 
-验收时加 `--require-tracking`。降级或跳过时退出 1，正常查询退出 0。`doctor --check-recall` 在当前进程检查读取、开启和回滚写事务的能力。目录受限时，可用客户端原有的授权机制允许该命令访问专用数据目录。程序不会替你放宽权限。只读降级使用含 WAL 的临时快照，禁止事后补记。
+Add `--require-tracking` for acceptance checks. Degraded or skipped operation exits 1; a normal query exits 0. `doctor --check-recall` checks the current process's ability to read and to begin and roll back a write transaction. In a restricted directory, use the client's existing authorization mechanism to allow the command to access the dedicated data directory. The program does not relax permissions for you. Read-only fallback uses a temporary snapshot that includes the WAL; backfilling afterward is prohibited.
 
-可选的任务开始指令单独安装到工作区。先预览，去掉 `--dry-run` 后执行。Codex、Kimi 和 OpenCode 共用 AGENTS.md，Claude Code 使用 CLAUDE.md。共用同一文件的客户端也共用同一个区块。用 `--remove-recall-instructions` 移除原样区块。改动过的区块受保护。这个操作不会重装 Skill、钩子或调度器。
+Optional task-start instructions can be installed separately in a workspace. Preview first, then rerun without `--dry-run`. Codex, Kimi, and OpenCode share AGENTS.md; Claude Code uses CLAUDE.md. Clients sharing a file also share the same block. Remove an unchanged block with `--remove-recall-instructions`. Modified blocks are protected. This operation does not reinstall Skills, hooks, or the scheduler.
 
 ```bash
 super-rsi setup --workspace "$PWD" --harness codex --harness kimi --harness claude --harness opencode --install-recall-instructions --dry-run
 ```
 
-`status` 的 `learning.reuse` 给出已记录任务、召回条数、有反馈、无反馈、外部已评价的召回数，以及按召回 ID 去重的反馈覆盖率。零分母返回 null。未调用和零命中任务没有记录，不能据此计算全量任务命中率。只读的 `duplicates` 在指定项目内按正文词项重合度列出候选，需人工核对方向、例外和能力。不会合并或转移证据。
+`status` reports `learning.reuse`: recorded tasks, recalled lessons, recalls with and without feedback, externally evaluated recalls, and feedback coverage deduplicated by recall ID. A zero denominator returns null. Tasks with no invocation or zero matches have no record, so these figures cannot be used to calculate a hit rate across all tasks. Read-only `duplicates` lists candidates within the specified project based on term overlap in rule text. Direction, exceptions, and capabilities require human review; it neither merges rules nor transfers evidence.
 
-评审独立接收规则正文和适用范围。召回区块按时间从新到旧，最多 8,000 字符，放不下的整条跳过，见 `auto --json` 的 `omitted_recalls`。自动评审的外部反馈必须引用有时间、来源相符且非空的 evidence_turn。相似规则另列，最多三条，仅用于识别重复建议，不能用来归因。
+Reviewers independently receive the rule text and its applicability scope. Recall blocks are ordered newest first and limited to 8,000 characters; an entire entry is skipped if it does not fit. See `omitted_recalls` in `auto --json`. External feedback from automatic review must reference a non-empty evidence_turn with a timestamp and a matching source. Similar rules are listed separately, up to three, solely to identify duplicate suggestions; they cannot be used for attribution.
 
-### 兼容接口 recall
+### Compatibility Interface: recall
 
-手动查询或原有脚本可继续使用以下命令。
+Manual queries and existing scripts can continue to use the following command.
 
 ```bash
 .venv/bin/super-rsi recall \
@@ -273,65 +275,65 @@ super-rsi setup --workspace "$PWD" --harness codex --harness kimi --harness clau
   --harness codex
 ```
 
-`--query` 可以重复，建议一次提供 2–3 个中英文或同义改写；已有的单查询命令继续可用。Python 接口 `LearningEngine.recall` 同样接受字符串或字符串列表。结果按 Lesson 去重，每条经验取各查询中的最高匹配分。
+`--query` can be repeated. Providing 2–3 Chinese/English or synonymous paraphrases at once is recommended; existing single-query commands remain supported. The Python interface `LearningEngine.recall` likewise accepts a string or a list of strings. Results are deduplicated by Lesson, with each lesson receiving its highest match score across all queries.
 
-检索逻辑复用 [super-memory](https://github.com/chaocai2001/super-memory) 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。支持少量中英文短语扩展，直接匹配优先。仍建议提供英文改写。仅规范已知能力名的大小写和连字符，shell、terminal、execute_code 不能互相替代。
+The retrieval logic reuses [super-memory](https://github.com/chaocai2001/super-memory)'s English stemming, Chinese bigrams, and low-weight unigram matching, with field weighting. The implementation lives inside the Super-RSI project and remains offline with zero runtime dependencies. A small set of Chinese-English phrase expansions is supported, with direct matches taking priority. English paraphrases are still recommended. Only case and hyphens are normalized for known capability names; shell, terminal, and execute_code cannot substitute for one another.
 
-将示例中的 project 替换为日志中使用的实际项目标识或完整目录路径；`--capability` 只填写当前可用的能力，可以重复。任务、会话和 harness 也必须使用实际值。
+Replace the example project with the actual project identifier or full directory path used in logs. Specify only currently available capabilities with `--capability`; it can be repeated. Task, session, and harness values must also be real.
 
-返回结果只包含 Agent 需要的短字段：Lesson ID、规则、scope、状态、匹配分和召回模式。
+Results contain only the short fields an agent needs: Lesson ID, rule, scope, status, match score, and recall mode.
 
-`match_score` 表示关键词匹配程度，不代表经验的可信度；可信状态由外部证据决定。Agent 仍需检查 `scope.when` 和 `scope.not_when`，判断经验是否适用于当前任务。
+`match_score` indicates keyword relevance, not trustworthiness; trust status is determined by external evidence. The agent must still inspect `scope.when` and `scope.not_when` to decide whether the lesson applies to the current task.
 
-- `provisional_hypothesis`：从日志总结出，仍需验证。
-- `verified_rule`：已经满足外部证据门控。
+- `provisional_hypothesis`: distilled from logs and still awaiting validation.
+- `verified_rule`: has met the external evidence gate.
 
-提供 `task-id/session-id/harness` 时，系统为最终返回的每条经验写一条 `result=recalled` 的 UsageRecord。一次多查询调用对同一规则只记录一次；没有匹配规则时不写使用记录。省略任务上下文时，`recall` 是纯查询，不写数据。后续评审会验证同 task/session 的实际召回记录，再复制召回时间并追加复用结果。
+When `task-id/session-id/harness` are provided, the system writes one `result=recalled` UsageRecord for each lesson ultimately returned. A multi-query call records the same rule only once; no usage record is written when there are no matching rules. Without task context, `recall` is a pure query and writes no data. Later review verifies the actual recall record for the same task/session, copies its recall time, and appends the reuse outcome.
 
-默认只召回当前 project 和人工公开的 user 级经验。Python 和 CLI 省略项目时均使用 `default`。跨项目召回需要显式指定 `--include-other-projects` 或 `include_other_projects=True`。
+By default, recall returns only experience from the current project and manually publicized user-level experience. Both Python and CLI use `default` when the project is omitted. Cross-project recall requires explicitly specifying `--include-other-projects` or `include_other_projects=True`.
 
-同一日志包含多个任务时，每个 `applications[]` 可分别指定 `task_id` 和 `recall_id`，整批反馈一起提交。旧的单任务评审可沿用顶层 `task_id`。评审匹配召回发生时的项目、Harness、会话和任务，即使显式跨项目复用了别处的规则，也只接受本次召回所在项目的结果。
+When one log contains multiple tasks, each `applications[]` entry can specify its own `task_id` and `recall_id`, with feedback for the entire batch submitted together. Older single-task reviews can continue using top-level `task_id`. Review matches the project, harness, session, and task at the time of recall. Even if a rule from elsewhere was explicitly reused across projects, only outcomes from the project where this recall occurred are accepted.
 
-声明性事实、偏好和项目约定由各自的记忆系统负责。例如 [super-memory](https://github.com/chaocai2001/super-memory) 可以通过自己的 Skill 独立召回；Super-RSI 不调用、包装或转发 super-memory CLI。
+Declarative facts, preferences, and project conventions belong to their respective memory systems. For example, [super-memory](https://github.com/chaocai2001/super-memory) can recall them independently through its own Skill; Super-RSI does not call, wrap, or forward the super-memory CLI.
 
-## 隔离、自动修订与归档
+## Quarantine, Automatic Revision, and Archiving
 
-规则状态为 `provisional / stable / quarantined / archived`；默认召回只返回前两类。一次有 `tool/test/user` 结果支持的未解决 `harmed` 会在同一事务中隔离旧规则。停用前已召回的进行中任务仍可补充结果，历史不会覆盖，隔离或归档状态也不会被后来的 helped 自动恢复。
+Rule statuses are `provisional / stable / quarantined / archived`; default recall returns only the first two. An unresolved `harmed` supported by a `tool/test/user` result quarantines the old rule in the same transaction. In-progress tasks that recalled the rule before deactivation can still append outcomes. History is not overwritten, and quarantine or archived status is not automatically reversed by later helped feedback.
 
-后台 `auto` 每轮最多修订一条符合条件的隔离规则。LLM 读取原规则、scope、支持和反例，返回替代规则、明确无法修复或暂无法判断；沿用已保存的主/备用评审者，所有尝试共享 60 秒执行预算。每个评审者最多尝试三次，按 5/15 分钟递增退避后切换。服务失败、非法建议或暂无法判断时，旧规则保持隔离，下一轮直接重试，最多失败三次后报告人工处理。明确无法修复则归档。每条规则谱系最多自动生成三代替代版，第三代再出现反例则归档，不继续自动生成第四代。
+Background `auto` revises at most one eligible quarantined rule per run. The LLM reads the original rule, scope, supporting evidence, and counterexamples, then returns a replacement, a definite unrepairable judgment, or an uncertain outcome. It uses the saved primary/fallback reviewers, and all attempts share a 60-second execution budget. Each reviewer is attempted at most three times, with 5/15-minute incremental backoff before failover. On service failure, an invalid suggestion, or an uncertain outcome, the old rule remains quarantined and is retried directly next run; after at most three failures, human handling is requested. A definite unrepairable judgment archives the rule. Each rule lineage receives at most three automatically generated replacement generations; if the third generation receives another counterexample, it is archived instead of generating a fourth.
 
-替代规则是新的 Lesson，用 `replaces_lesson_id` 指向旧版，从 provisional 重新开始，旧版归档。它不继承旧版外部证据或 stable 状态，也不会把旧反例批量标记为已解决。相同正文与 scope 的建议不能复活旧规则。公开规则的自动修订版属于触发任务的项目私有范围，不继承公开批准。
+A replacement is a new Lesson that points to the old one through `replaces_lesson_id`, restarts as provisional, and archives the old Lesson. It inherits neither external evidence nor stable status, and it does not mark old counterexamples resolved in bulk. A suggestion with identical text and scope cannot revive an old rule. An automatic revision of a public rule is private to the project of the triggering task and does not inherit public approval.
 
-最近三个独立 session 的已评审外部结果连续为 `no_effect`，且该窗口内没有 helped 时，规则自动归档。同一 session 不重复累计；未知、自评、仅召回或长期未使用不作为无用证据。归档保留全部数据，只退出召回。
+A rule is automatically archived when reviewed external outcomes from the most recent three independent sessions are consecutively `no_effect`, with no helped outcome in that window. The same session is not counted more than once. Unknown outcomes, self-assessments, recall alone, and long periods without use do not count as ineffectiveness evidence. Archiving retains all data and only removes the rule from recall.
 
-需要主动管理规则时：
+To manage rules manually:
 
 ```bash
 .venv/bin/super-rsi revise lesson_... --data @replacement.json
-.venv/bin/super-rsi archive-lesson lesson_... --reason "已不适用"
+.venv/bin/super-rsi archive-lesson lesson_... --reason "No longer applicable"
 ```
 
-`replacement.json` 包含新的 `statement`、`scope` 和可选 `required_capabilities`；修订公开规则可用 `--project` 指定项目。命令与后台调用同一修订实现，不会直接把替代规则设为 stable。`next` 会报告隔离原因、修订失败/耗尽以及需要人工处理的关联 Skill。
+`replacement.json` contains a new `statement`, `scope`, and optional `required_capabilities`; when revising a public rule, `--project` can specify the project. The command and background processing use the same revision implementation and never directly mark a replacement stable. `next` reports quarantine reasons, failed or exhausted revisions, and associated Skills requiring human handling.
 
-关联到隔离或归档规则的已发布 Skill 会自动停用。canonical 包和每个导出副本分别按保存的哈希检查：未改动的程序管理副本先备份，再提交停用意图、原子移出加载目录，最后保存 disabled 状态；中断后重跑恢复，不会把已移出的包错误标为 active。手工修改的文件保留并报告，锁定或 pinned 的整个 Skill 只报告。停用备份保存在 `archive/.disabled-snapshots/` 和 `archive/.disabled-sources/`，不会自动永久删除。
+Published Skills associated with quarantined or archived rules are automatically deactivated. The canonical package and each exported copy are checked against its saved hash. An unmodified program-managed copy is backed up first; then the deactivation intent is committed, the package is atomically moved out of the loading directory, and finally disabled status is saved. Rerunning after interruption resumes safely and does not incorrectly mark an already removed package active. Manually modified files are preserved and reported; locked or pinned Skills are only reported. Deactivation backups are stored in `archive/.disabled-snapshots/` and `archive/.disabled-sources/` and are never permanently deleted automatically.
 
-停用影响后续加载，无法撤回已经进入会话上下文的内容。旧候选不能再批准，引用停用规则的版本也不能重新导出或恢复；替代规则重新成为 stable 后需生成新 Skill 候选，仍按原审批流程发布。
+Deactivation affects future loading and cannot retract content already in a session context. Old candidates can no longer be approved, and revisions referencing deactivated rules cannot be re-exported or restored. Once a replacement rule becomes stable again, a new Skill candidate must be generated and published through the normal approval workflow.
 
-## 可选：发布 Skill
+## Optional: Publishing Skills
 
-当 `next` 提示有尚未生成候选的 stable Lesson：
+When `next` reports a stable Lesson for which no candidate has been generated:
 
 ```bash
 .venv/bin/super-rsi draft lesson_... --skill-name testing-verification
 ```
 
-检查候选后，由人工批准：
+After inspecting the candidate, a human approves it:
 
 ```bash
 .venv/bin/super-rsi approve revision_...
 ```
 
-导出到不同 harness：
+Export it to different harnesses:
 
 ```bash
 .venv/bin/super-rsi export testing-verification --harness kimi
@@ -340,68 +342,68 @@ super-rsi setup --workspace "$PWD" --harness codex --harness kimi --harness clau
 .venv/bin/super-rsi export testing-verification --harness opencode
 ```
 
-回滚当前发布版本：
+Roll back the current published revision:
 
 ```bash
 .venv/bin/super-rsi rollback revision_... --approved-by your-name
 ```
 
-发布保留 base hash、锁定、目标副本修改保护、发布前快照和单次回滚。包含 `scripts/` 的候选必须先通过显式 holdout 评测：
+Publication preserves the base hash, locking, destination-copy modification protection, pre-publication snapshots, and single-step rollback. A candidate containing `scripts/` must first pass an explicit holdout evaluation:
 
 ```bash
 .venv/bin/super-rsi evaluate revision_... \
   --source kimi --data @held-out-cases.json --allow-execution
 ```
 
-评测在临时目录中运行 baseline 和包含脚本、引用、资源的完整候选包，并自动把报告关联到候选。只有两侧都有明确测试结果的配对用例才参与比较。没有可比用例时，结果为 `UNVERIFIABLE`。发布时核对 `candidate_hash` 并按用例重新计算结果，只有 `IMPROVED` 或 `NO_CHANGE` 允许发布。
+Evaluation runs the baseline and the complete candidate package—including scripts, references, and resources—in temporary directories and automatically associates the report with the candidate. Only paired cases with explicit test results on both sides participate in comparison. With no comparable cases, the result is `UNVERIFIABLE`. Publication verifies `candidate_hash` and recalculates results by case; only `IMPROVED` or `NO_CHANGE` may be published.
 
-发布和回滚会先保存并同步快照，再提交操作意图，最后替换文件并提交元数据。真实写操作会在文件锁内恢复未完成的操作；遇到未知的人工修改时拒绝覆盖。
+Publication and rollback first save and synchronize snapshots, then commit the operation intent, and finally replace files and commit metadata. Real write operations recover incomplete operations while holding the file lock and refuse to overwrite unknown human modifications.
 
-锁定的 Skill 无法发布或回滚。普通发布在安装前和中断恢复时复核规则是否仍为 stable，失效时撤销该次发布。`next` 和 `approve` 共用评测判定。评测结果为 `REGRESSION` 或 `UNVERIFIABLE` 时，`next` 提示重新评测，候选不计入待批准数量。
+A locked Skill cannot be published or rolled back. Normal publication rechecks that the rule is still stable before installation and during interruption recovery, and cancels that publication if it is no longer valid. `next` and `approve` share the same evaluation judgment. When evaluation returns `REGRESSION` or `UNVERIFIABLE`, `next` requests another evaluation and the candidate is not counted as awaiting approval.
 
-人工改写并脱敏 stable Lesson 后，可公开为 user 级副本：
+After manually rewriting and sanitizing a stable Lesson, you can publicize it as a user-level copy:
 
 ```bash
 .venv/bin/super-rsi publicize lesson_... --approved-by your-name --data '{
-  "statement": "在自动化测试验证中检查测试收集数量",
-  "scope": {"when": "项目预期包含测试", "not_when": "项目明确没有测试"}
+  "statement": "Check the number of tests collected during automated test verification",
+  "scope": {"when": "The project is expected to contain tests", "not_when": "The project explicitly has no tests"}
 }'
 ```
 
-## 数据格式
+## Data Format
 
-0.8.0 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+Version 0.8.0 retains the SQLite format from 0.6.0 (`PRAGMA user_version = 1`), with `lessons` and `usage_records` as the learning business tables. Opening an existing database in the current format only checks its version; it does not perform an upgrade or request an initialization write transaction.
 
-未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
+Unmarked databases and other versions produce explicit errors. They are not converted automatically, and no `migrate` command is provided. In the current format, Lesson IDs are generated from rule, scope, and project; usage and publication references consistently point to that ID. Candidates must contain the actual package and its bound hash. Publication recovery requires complete before/after snapshots and no longer reconstructs files from old metadata.
 
-新安装可使用空数据目录。更新既有安装前应先完成离线数据整理，再切换代码；历史转换工具不随运行时分发。
+A new installation can use an empty data directory. Before updating an existing installation, finish offline data cleanup and then switch the code; historical conversion tools are not distributed with the runtime.
 
-## 数据与边界
+## Data and Boundaries
 
 ```text
 ~/.super-rsi/
-  state.db                 # 经验规则、使用历史、日志进度及发布元数据
-  skills.lock              # Skill 文件变更与恢复的进程锁
-  notifications.json       # 系统通知去重状态
-  skills/                  # canonical Skill
-  candidates/              # 待审批候选
-  revision_blobs/          # 发布前后快照
-  archive/                 # 可恢复归档
-  setup.json               # harness 与调度配置
+  state.db                 # Lessons, usage history, log progress, and publication metadata
+  skills.lock              # Process lock for Skill file changes and recovery
+  notifications.json       # System notification deduplication state
+  skills/                  # Canonical Skills
+  candidates/              # Candidates awaiting approval
+  revision_blobs/          # Before/after publication snapshots
+  archive/                 # Recoverable archive
+  setup.json               # Harness and scheduling configuration
 ```
 
-- 原始 transcript、工具结果和 worker 输出都是不可信输入。
-- 日志片段与游标原子提交，评审结果与 reviewed 标记原子提交。
-- 项目私有经验按项目区分身份，Lesson ID 与使用、发布引用保持一致；跨项目的事后观察不支撑私有经验稳定化。
-- 自动学习维护 Lesson 和 UsageRecord、修订与停用规则；不会自动发布修订后的 Skill。
-- 跨项目公开、发布、脚本评测、回滚和强制覆盖保留人工边界。
-- 自动生成的脚本没有隐式执行权限。
+- Raw transcripts, tool results, and worker output are all untrusted input.
+- Log fragments and cursors are committed atomically; review results and reviewed markers are committed atomically.
+- Project-private experience uses project-specific identity, and Lesson IDs remain consistent across usage and publication references; observations from other projects do not stabilize private experience.
+- Automatic learning maintains Lessons and UsageRecords and revises and deactivates rules; it does not automatically publish revised Skills.
+- Cross-project publication, Skill publication, script evaluation, rollback, and forced overwrite retain human boundaries.
+- Automatically generated scripts have no implicit execution permission.
 
-## 验证
+## Verification
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -m compileall -q src tests
 ```
 
-测试覆盖 SQLite 事务与幂等、日志适配、UsageRecord 状态门控、后台自动化、当前数据格式校验、CLI 端到端、Skill 发布/回滚和隔离评测。
+Tests cover SQLite transactions and idempotency, log adapters, UsageRecord status gates, background automation, current data-format validation, CLI end-to-end behavior, Skill publication/rollback, and quarantine evaluation.

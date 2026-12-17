@@ -1,6 +1,6 @@
 # Super-RSI 召回与反馈改造方案
 
-基线为 0.7.2，调研日期为 2026-12-17。本文保留原设计。实现已覆盖四个客户端，实际接口见 [README](../README.md#日常任务用-inject)，测试与已知限制见[验证记录](recall-feedback-verification.md)。
+基线为 0.7.2，调研日期为 2026-12-17。本文保留原设计。实现已覆盖四个客户端，实际接口见 [README](../README.zh-CN.md#日常任务用-inject)，测试与已知限制见[验证记录](recall-feedback-verification.md)。
 
 ## 第一版要交付什么
 
@@ -85,7 +85,7 @@ super-rsi inject "修复后台任务" "worker repaired backoff" \
 
 ## PR 3　让入口在真实工作中被调用，并能检查效果
 
-**接入** 更新 [任务指令](../skills/super-rsi/SKILL.md)、[QUICKSTART.md](../QUICKSTART.md)、[README.md](../README.md)。现有 SessionEnd 和 OpenCode idle 继续负责事后学习。首版通过任务开始指令触发 inject，不依赖尚未验证的客户端事件。
+**接入** 更新 [任务指令](../skills/super-rsi/SKILL.md)、[QUICKSTART.md](../QUICKSTART.zh-CN.md)、[README.md](../README.zh-CN.md)。现有 SessionEnd 和 OpenCode idle 继续负责事后学习。首版通过任务开始指令触发 inject，不依赖尚未验证的客户端事件。
 
 1. 先在 super-rsi 项目试用。为 setup 增加可选 `--install-recall-instructions`，仅在已选 Codex 时向指定 workspace 的 AGENTS.md 写入带起止标记的独立区块。保留其他文本，重复安装无变化，dry-run 展示目标与差异。标记损坏或内容被人工改动时停止覆盖。提供只移除原样区块的卸载方法。默认不写全局指令。
 2. 指令要求非平凡任务在首次实质操作前调用一次 inject，传两种关键词和真实任务 ID。查询无结果或降级时继续工作，避免循环重试。实际采用时在正常工作记录中说明采用的判断和后续可验证结果。无需为了获得反馈强行使用任何规则。
