@@ -29,6 +29,11 @@ class ClaudeAdapter:
         self.home = home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         self.projects_dir = self.home / "projects"
 
+    def session_context(self, session_id: str) -> tuple[str | None, bool | None] | None:
+        for path in self.projects_dir.glob(f"*/{session_id}.jsonl"):
+            return self._metadata(path).get("cwd"), self.worker_session_status(path)
+        return None
+
     def find_log_files(
         self, workspace: Path | None = None, session_id: str | None = None,
     ) -> list[Path]:

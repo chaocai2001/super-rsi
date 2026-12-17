@@ -9,25 +9,27 @@ The default workflow is log-first: recall useful lessons, do the task normally, 
 
 ## Before a non-trivial task
 
-Recall relevant procedural lessons:
+For Codex, Claude Code, Kimi and OpenCode, run this once before substantive work. Skip review, repair, evaluation, dedicated learning and memory digest workers.
 
 ```bash
-super-rsi recall --query "<Chinese task keywords>" --query "<English paraphrase>" \
-  --capability test --project <actual-project-id-or-path> \
-  --task-id <stable-task-id> --session-id <real-session-id> --harness <kimi|codex|claude|opencode>
+super-rsi inject "<Chinese task keywords>" "<English paraphrase>" \
+  --harness <codex|claude|kimi|opencode> --task-id <unique-task-id> \
+  --capability test
 ```
 
-Provide 2–3 Chinese/English or synonymous query variants in one call using repeated `--query`. Single-query calls remain valid. Matching is offline keyword search with English word/stem and Chinese bigram/low-weight unigram matching; it does not translate queries automatically. Use the actual project identifier or path used in session logs, the real task/session/harness context, and only currently available capabilities. Replace the example `test` capability as appropriate; repeat `--capability` for multiple available capabilities or omit it when none are available.
+Use the actual client. Choose a fresh ID for each independent task, retaining it for retries. Supply 1–3 short paraphrases. Declare only necessary available capabilities and omit the example capability if unavailable. Matching is offline with limited bilingual phrase expansion. Inspect both scope.when and scope.not_when. Match scores describe relevance only.
 
-Results are deduplicated by Lesson, taking the highest score across query variants. `match_score` ranks lexical relevance, not confidence; check both `scope.when` and `scope.not_when` before applying a lesson.
+Use the actual native session ID and log workspace via `--session-id` and `--project` if available. Otherwise inject can use a session ID supplied by the client environment or a launcher setting both SUPER_RSI_HARNESS and SUPER_RSI_SESSION_ID. Never infer identity from the latest log. Do not substitute another client's ID or invent an ID. When changing subdirectories retain the original log workspace.
 
-Supplying task and session context records one `recalled` UsageRecord per final returned Lesson, deduplicated across query variants. No matching lessons means no usage records. Without task context, recall is a read-only query. Later reviews append result records referencing the actual recalled usage record; they do not overwrite recall history.
+- `tracked` records each matched rule once per task. Repeating a task returns the original usage ID and time. No match requires no action.
+- `read_only` can still supply guidance but creates no reuse evidence. Check the reason. If the real session context is available, supply it before work. If the database is read-only, use `super-rsi doctor --check-recall` to diagnose access. Continue without tracking when unavailable. Do not backdate a recall.
+- `skipped` means internal work is excluded. Legacy `recall --query ...` remains available for manual searches.
 
 Treat `provisional_hypothesis` results as uncertain and `verified_rule` results as externally supported. Do not force a lesson into the task when its scope does not apply. Quarantined and archived lessons are excluded from default recall; do not bypass that exclusion. Declarative knowledge, preferences, and project conventions belong to other tools such as the [super-memory](https://github.com/chaocai2001/super-memory) Skill; Super-RSI does not call them.
 
 ## During and after the task
 
-Work normally and preserve concrete tool, test, or user results in the session. Do not declare improvement from self-assessment.
+When a rule applies, briefly identify the check or decision it informed in the normal work log. Preserve concrete tool, test, or user results in the session. A retrieval result alone never proves use. Use `super-rsi status` to inspect reuse counts and `super-rsi duplicates --project <actual-project>` for read-only similarity suggestions. Do not declare improvement from self-assessment.
 
 Run `super-rsi auto` when the user asks to learn or digest sessions. It incrementally reads logs, skips active sessions, reviews completed work, stores Lessons and flat UsageRecords, recalculates evidence-based status, quarantines harmful rules, attempts one bounded repair, archives persistently unhelpful rules, and stops managed Skill copies that reference inactive rules. SessionEnd hooks and the scheduler run the same path automatically.
 

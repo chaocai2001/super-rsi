@@ -160,7 +160,9 @@ class LearningEngineTest(unittest.TestCase):
         }
         self.engine.store.create_lesson(lesson)
         project = lesson["project"]
-        self.assertEqual(self.engine.recall("修复后台任务后确认恢复", project=project), [])
+        chinese = self.engine.recall("修复后台任务后确认恢复", project=project)
+        self.assertEqual([row["lesson_id"] for row in chinese], [lesson["lesson_id"]])
+        self.assertLess(chinese[0]["match_score"], 0.5)
         recalled = self.engine.recall(["修复后台任务后确认恢复", "worker repaired backoff"], project=project)
         self.assertEqual([item["lesson_id"] for item in recalled], [lesson["lesson_id"]])
         self.assertEqual(self.engine.recall("the and a", project=project), [])

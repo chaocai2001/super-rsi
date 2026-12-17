@@ -31,6 +31,13 @@ class CodexAdapter:
     def __init__(self, sessions_dir: Path | None = None):
         self.sessions_dir = sessions_dir or Path.home() / ".codex" / "sessions"
 
+    def session_context(self, session_id: str) -> tuple[str | None, bool | None] | None:
+        for path in self.sessions_dir.rglob(f"*{session_id}.jsonl"):
+            meta = self._metadata(path)
+            if (meta.get("id") or meta.get("session_id")) == session_id:
+                return meta.get("cwd"), self.worker_session_status(path)
+        return None
+
     def find_log_files(
         self, workspace: Path | None = None, session_id: str | None = None,
     ) -> list[Path]:

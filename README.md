@@ -2,9 +2,9 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-当前版本：**0.7.2**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.2)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.8.0**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-0.7.2 修复多任务反馈漏记和外部证据误判，统一项目召回范围，并改进日志去重、OpenCode 错误报告及 Skill 发布恢复。现有 0.7.x 数据库无需迁移。
+0.8.0 为四个客户端增加 `inject` 任务召回、反馈覆盖统计和只读相似经验检查。评审会收到完整规则与适用范围，重试同一任务时保留首次召回时间。现有 0.7.x 数据库无需迁移。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -53,7 +53,7 @@ flowchart TD
 主线分为三步：
 
 1. **从经历提炼经验。** 后台读取结束或静默的会话，LLM 判断是否有值得复用的做法，生成带 scope 的 Lesson，同时记录这次观察。每条日志不一定都会产生规则。
-2. **通过实践验证经验。** Agent 在新任务开始前调用 `recall`，取回相关规则并记录召回；任务后的日志评审再追加“有帮助、有害、无效果或未知”的反馈。只有外部证据达标，Lesson 才成为 stable。
+2. **通过实践验证经验。** Agent 在新任务开始前调用 `inject`，取回相关规则并记录召回；任务后的日志评审再追加“有帮助、有害、无效果或未知”的反馈。只有外部证据达标，Lesson 才成为 stable。
 3. **把可靠经验整理成 Skill。** stable Lesson 可以生成候选，经过人工审批后发布和导出。Lesson 本身已可召回使用，发布 Skill 是可选步骤。
 
 **LLM 负责理解和提出建议，代码负责记账与执行门控。** LLM 读取日志、判断旧规则的使用结果，也为隔离规则提出修订；关键词召回、身份与时间校验、状态计算和发布检查由确定性代码完成。LLM 不能直接指定 stable 或批准 Skill。
@@ -226,7 +226,41 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 ## 召回经验
 
-在相似任务开始前，agent 执行：
+### 日常任务用 inject
+
+Codex、Claude Code、Kimi、OpenCode 使用同一个入口。下例在 Codex 里执行。其他客户端将 `--harness` 换为 `claude`、`kimi` 或 `opencode`，并使用该客户端的真实会话。
+
+```bash
+super-rsi inject "修复后台任务" "worker repaired backoff" --harness codex --task-id verify-worker-01 --capability test
+super-rsi doctor --check-recall
+super-rsi status
+super-rsi duplicates --project "$PWD" --limit 5
+```
+
+每个独立任务用一个新的 `--task-id`，重试沿用。可显式传入 `--session-id` 和日志中的 `--project`，也可由启动器成对传入 `SUPER_RSI_HARNESS` 与 `SUPER_RSI_SESSION_ID`。客户端环境变量仅在实际存在时使用。可用名称为 `CODEX_THREAD_ID`、`CLAUDE_CODE_SESSION_ID`、`KIMI_SESSION_ID`、`OPENCODE_SESSION_ID`。部分版本不会导出这些变量。请勿猜测最近的会话。原生日志和已采集记录提供项目目录，冲突时停止写入。无可核实的项目时，仅显式提供完整身份和项目才能记账。
+
+| 返回值 | 如何处理 |
+| --- | --- |
+| `tracked` | 正式库按客户端、项目、会话、任务、经验去重。检查 matched、new_records 和 existing_records。命中为零不写使用记录 |
+| `read_only` | 查看 reason。缺少任务或身份、无法写库时仍可查询已有数据，正式库不会收到反馈依据 |
+| `skipped` | 内部工作进程跳过召回 |
+| `error` 字段 | 库不可读、格式错误或身份冲突，退出码 2。排查后再试 |
+
+验收时加 `--require-tracking`。降级或跳过时退出 1，正常查询退出 0。`doctor --check-recall` 在当前进程检查读取、开启和回滚写事务的能力。目录受限时，可用客户端原有的授权机制允许该命令访问专用数据目录。程序不会替你放宽权限。只读降级使用含 WAL 的临时快照，禁止事后补记。
+
+可选的任务开始指令单独安装到工作区。先预览，去掉 `--dry-run` 后执行。Codex、Kimi 和 OpenCode 共用 AGENTS.md，Claude Code 使用 CLAUDE.md。共用同一文件的客户端也共用同一个区块。用 `--remove-recall-instructions` 移除原样区块。改动过的区块受保护。这个操作不会重装 Skill、钩子或调度器。
+
+```bash
+super-rsi setup --workspace "$PWD" --harness codex --harness kimi --harness claude --harness opencode --install-recall-instructions --dry-run
+```
+
+`status` 的 `learning.reuse` 给出已记录任务、召回条数、有反馈、无反馈、外部已评价的召回数，以及按召回 ID 去重的反馈覆盖率。零分母返回 null。未调用和零命中任务没有记录，不能据此计算全量任务命中率。只读的 `duplicates` 在指定项目内按正文词项重合度列出候选，需人工核对方向、例外和能力。不会合并或转移证据。
+
+评审独立接收规则正文和适用范围。召回区块按时间从新到旧，最多 8,000 字符，放不下的整条跳过，见 `auto --json` 的 `omitted_recalls`。自动评审的外部反馈必须引用有时间、来源相符且非空的 evidence_turn。相似规则另列，最多三条，仅用于识别重复建议，不能用来归因。
+
+### 兼容接口 recall
+
+手动查询或原有脚本可继续使用以下命令。
 
 ```bash
 .venv/bin/super-rsi recall \
@@ -241,7 +275,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 `--query` 可以重复，建议一次提供 2–3 个中英文或同义改写；已有的单查询命令继续可用。Python 接口 `LearningEngine.recall` 同样接受字符串或字符串列表。结果按 Lesson 去重，每条经验取各查询中的最高匹配分。
 
-检索逻辑复用 [super-memory](https://github.com/chaocai2001/super-memory) 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。它不会自动翻译，因此中文查询需要由 Agent 补充英文改写，才能匹配纯英文经验。
+检索逻辑复用 [super-memory](https://github.com/chaocai2001/super-memory) 的英文词干、中文双字和低权重单字匹配，并按字段加权；实现保存在 Super-RSI 项目内，保持离线、零运行时依赖。支持少量中英文短语扩展，直接匹配优先。仍建议提供英文改写。仅规范已知能力名的大小写和连字符，shell、terminal、execute_code 不能互相替代。
 
 将示例中的 project 替换为日志中使用的实际项目标识或完整目录路径；`--capability` 只填写当前可用的能力，可以重复。任务、会话和 harness 也必须使用实际值。
 
@@ -336,7 +370,7 @@ Codex 新钩子需要用户在 `/hooks` 中检查并信任，安装程序不会�
 
 ## 数据格式
 
-0.7.2 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+0.8.0 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
 未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 

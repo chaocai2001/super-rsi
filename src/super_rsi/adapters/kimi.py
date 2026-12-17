@@ -29,6 +29,13 @@ class KimiAdapter:
     def __init__(self, home: Path | None = None):
         self.home = home or Path(os.environ.get("KIMI_CODE_HOME") or Path.home() / ".kimi-code")
 
+    def session_context(self, session_id: str) -> tuple[str | None, bool | None] | None:
+        for path in (self.home / "sessions").glob(f"*/{session_id}/agents/main/wire.jsonl"):
+            state = self._state(path)
+            if state.get("id") == session_id:
+                return state.get("cwd"), self.worker_session_status(path, state)
+        return None
+
     def find_log_files(
         self, workspace: Path | None = None, session_id: str | None = None,
     ) -> list[Path]:

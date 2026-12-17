@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
+### 新功能
+
+- Codex、Claude Code、Kimi 和 OpenCode 统一使用 `super-rsi inject`。同一任务重试复用原召回记录和时间。缺少可信上下文或数据库不可写时，已有经验可通过只读快照查询。
+- `doctor --check-recall` 检查当前进程的读写能力。`status` 新增 `learning.reuse`，显示已记录任务、召回、反馈覆盖率和外部评价数量。
+- 支持有限的中英文短语扩展。`duplicates --project <项目路径>` 列出相似经验供核对，保留原始规则和证据。
+- 可用 `setup --install-recall-instructions` 在工作区安装任务开始指令，支持预览和移除。
+
+### 反馈与兼容性
+
+- 评审单独接收规则正文、适用条件和例外，避免工具输出截断。自动评审仅接受本次实际提供的召回。外部反馈必须引用对应类型、带时间且非空的 `evidence_turn`。
+- 保留原有 `recall` 接口。0.7.x 用户无需迁移数据库。升级前请保留自行修改的 Skill。客户端未提供会话信息时，传入真实的 `--harness`、`--session-id` 和 `--project`。
+
+### 验证与安装包
+
+- macOS 本地 326 项测试通过。四种客户端均使用合成样本完成了真实模型评审验证，测试结果保存在隔离数据库中。
+- `super_rsi-0.8.0-py3-none-any.whl` 适用于 Python 3.11 及以上版本。下载后可用 `shasum -a 256 -c SHA256SUMS` 核验。完整安装脚本见源码包。
+
 ## [0.7.2] - 2026-12-16
 
 ### 修复
@@ -157,6 +176,8 @@
 
 旧版本数据不能直接交给 0.6.0 打开。已有安装应先停用后台学习并备份，在离线整理和完整性检查通过后再切换；也可以使用新的空数据目录。运行时不分发历史转换工具。
 
+[0.8.0]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0
+[0.7.2]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.2
 [0.7.1]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.1
 [0.7.0]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.0
 [0.6.1]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.6.1

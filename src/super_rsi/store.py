@@ -452,6 +452,25 @@ class Store:
             rows = connection.execute(query, parameters).fetchall()
         return [self._decode(row, ("scope", "required_capabilities")) for row in rows]
 
+    def review_rules(self, ids: set[str]) -> dict[str, dict]:
+        if not ids:
+            return {}
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT lesson_id, statement, scope FROM lessons WHERE lesson_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(ids)),),
+            )
+            return {row["lesson_id"]: {"statement": row["statement"], "scope": json.loads(row["scope"])}
+                    for row in rows}
+
+    def session_projects(self, source: str, session_id: str) -> set[str]:
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT json_extract(payload, '$.cwd') FROM transcripts WHERE source=? AND session_id=?",
+                (source, session_id),
+            )
+            return {row[0] for row in rows if row[0]}
+
     def add_usage(self, record: dict[str, Any]) -> bool:
         columns = (
             "usage_id", "lesson_id", "task_id", "session_id", "harness", "project", "result",

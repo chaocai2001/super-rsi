@@ -62,6 +62,10 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(score_lesson("", "repair", "repair"), 3.0)
         self.assertEqual(score_lesson("repair", "repair", "repair"), 8.0)
 
+    def test_schema_keys_alone_do_not_match_natural_language_when(self):
+        self.assertEqual(score_lesson("When required capabilities change", "testing",
+                                      "not_when when required_capabilities"), 0)
+
     def test_stop_words_do_not_generate_matches(self) -> None:
         self.assertEqual(score_lesson("the worker and a repair", "", "the and a"), 0.0)
 

@@ -165,7 +165,7 @@ class CliEndToEndTest(unittest.TestCase):
                 "if 'session-a' in prompt:\n"
                 " review={'task_id':'task-a','session_id':'session-a','applications':[],'lesson':{'statement':'Inspect test collection','scope':{'when':'testing'},'required_capabilities':['test'],'evidence_turn':2,'outcome_source':'test','observation_summary':'collected 0'}}\n"
                 "else:\n"
-                " review={'task_id':'task-b','session_id':'session-b','applications':[{'lesson_id':os.environ['LESSON_ID'],'result':'helped','outcome_source':'test','observation_summary':'4 passed'}],'lesson':None}\n"
+                " review={'task_id':'task-b','session_id':'session-b','applications':[{'lesson_id':os.environ['LESSON_ID'],'evidence_turn':2,'result':'helped','outcome_source':'test','observation_summary':'4 passed'}],'lesson':None}\n"
                 "print(json.dumps(review))\n",
                 encoding="utf-8",
             )

@@ -26,6 +26,7 @@ from .ingest import HarnessIngest
 from .review import WorkerConfigurationError, review_with_failover, run_review_worker, transcript_from_event
 from .repair import repair_with_failover, run_repair_worker, validate_repair_response
 from .schema import EXTERNAL_SOURCES, EvidenceError, ValidationError
+from .search import related_rules
 from .skills import DEFAULT_SKILL_ROOTS, SkillManager, replace_package, skill_root
 from .store import Store
 from .util import atomic_write_json, atomic_write_text, canonical_json, content_hash, is_internal_worker, read_json, utc_now
@@ -432,13 +433,20 @@ def _review_pending(
         attempts = []
         try:
             transcript = transcript_from_event(event)
-            recalls = engine.recalls_for_event(event)
+            recalls, omitted = engine.review_context_for_event(event)
+            supplied = {row["usage_id"] for row in recalls}
+            worker = reviewer
+            if reviewer is run_review_worker:
+                project = transcript.cwd or "default"
+                candidates = engine.store.recall_lessons(project, False)
+                references = related_rules(candidates, transcript_prompt(transcript), {r["lesson_id"] for r in recalls})
+                worker = partial(reviewer, references=references)
             review, used_reviewer, attempts = review_with_failover(
                 [primary_adapter, *fallback_adapters], transcript,
-                recalls=recalls, timeout=timeout, reviewer=reviewer,
+                recalls=recalls, timeout=timeout, reviewer=worker,
             )
             applied = engine.apply_review(
-                review, event["event_id"], transcript.source, transcript.cwd,
+                review, event["event_id"], transcript.source, transcript.cwd, supplied_recalls=supplied,
             )
             disabled = applied.get("disabled_lesson_ids", [])
             if disabled and skill_stop is not None:
@@ -449,6 +457,7 @@ def _review_pending(
                 "review_id": applied["review_id"],
                 "lesson_id": lesson["lesson_id"] if lesson else None,
                 "applications": len(applied.get("applications", [])),
+                "omitted_recalls": omitted,
                 "reviewer": used_reviewer,
                 "attempts": attempts,
             })

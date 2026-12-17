@@ -44,6 +44,18 @@ class OpenCodeAdapter:
         self.storage_dir = self.data_dir / "storage"
         self._last_parse = {}
 
+    def session_context(self, session_id: str) -> tuple[str | None, bool | None] | None:
+        if self.db_path.is_file():
+            with _read_db(self.db_path) as conn:
+                session = _db_sessions(conn, session_id).get(session_id)
+                if session:
+                    return session["directory"], _db_worker_status(conn, session_id)
+        for path in (self.storage_dir / "session").glob(f"*/{session_id}.json"):
+            data = _load_json(path)
+            if data and data.get("id", path.stem) == session_id:
+                return data.get("directory"), _json_worker_status(self.storage_dir, data, path.stem)
+        return None
+
     def find_log_files(
         self, workspace: Path | None = None, session_id: str | None = None,
     ) -> list[OpenCodeLog]:

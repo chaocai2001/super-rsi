@@ -14,10 +14,12 @@ from .adapters.codex import CodexAdapter
 from .adapters.kimi import KimiAdapter
 from .adapters.opencode import OpenCodeAdapter
 from .automation import (
-    LEARNING_SOURCES, detect_local_harnesses, doctor, launch_session_end, next_actions, run_auto, setup,
+    LEARNING_SOURCES, detect_local_harnesses, doctor, launch_session_end, next_actions, preview_home, run_auto, setup,
 )
 from .engine import LearningEngine
 from .evaluation import EvaluationRunner
+from .inject import check_recall, duplicates, inject
+from .instructions import workspace_instructions
 from .schema import EvidenceError, ValidationError
 from .skills import SkillManager
 from .util import read_json
@@ -70,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("setup", help="Install the agent skill and optional scheduling")
     command.add_argument("--harness", action="append", choices=("kimi", "codex", "claude", "opencode"))
     command.add_argument("--workspace", type=Path, default=Path.cwd())
+    instructions = command.add_mutually_exclusive_group()
+    instructions.add_argument("--install-recall-instructions", action="store_true",
+                              help="Only install workspace recall guidance in AGENTS.md or CLAUDE.md")
+    instructions.add_argument("--remove-recall-instructions", action="store_true",
+                              help="Only remove unmodified workspace recall guidance")
     command.add_argument("--schedule", action="store_true")
     command.add_argument("--force", action="store_true")
     command.add_argument("--notify", action=argparse.BooleanOptionalAction, default=True)
@@ -96,7 +103,23 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("next", "doctor"):
         command = commands.add_parser(name)
         command.add_argument("--json", action="store_true")
+        if name == "doctor":
+            command.add_argument("--check-recall", action="store_true")
     commands.add_parser("status")
+
+    command = commands.add_parser("inject", help="Recall lessons with idempotent task tracking")
+    command.add_argument("queries", nargs="+")
+    command.add_argument("--harness", choices=LEARNING_SOURCES)
+    command.add_argument("--session-id")
+    command.add_argument("--task-id")
+    command.add_argument("--project")
+    command.add_argument("--capability", action="append", default=[])
+    command.add_argument("--limit", type=int, default=3)
+    command.add_argument("--require-tracking", action="store_true", help="Exit 1 on skipped or read-only calls")
+
+    command = commands.add_parser("duplicates", help="Preview possible duplicates within one project")
+    command.add_argument("--project", required=True)
+    command.add_argument("--limit", type=int, default=10)
 
     command = commands.add_parser("recall", help="Recall concise lessons and optionally record prospective reuse")
     command.add_argument("--query", required=True, action="append", help="Query paraphrase; repeat for Chinese/English variants")
@@ -170,7 +193,16 @@ def _run_auto_command(args: argparse.Namespace, root: Path) -> dict:
 def run(args: argparse.Namespace) -> Any:
     root = Path(args.home)
     command = args.command
+    if command == "inject":
+        return inject(root, args, adapters_for(args))
+    if command == "duplicates":
+        return duplicates(root, args.project, args.limit)
     if command == "setup":
+        if args.install_recall_instructions or args.remove_recall_instructions:
+            if args.schedule or args.force or args.reviewer or args.fallback_reviewers is not None or not args.notify:
+                raise ValidationError("manage workspace instructions separately from ordinary setup")
+            return workspace_instructions(args.workspace, args.harness or detect_local_harnesses(),
+                                          remove=args.remove_recall_instructions, dry_run=args.dry_run)
         return setup(
             root, None, args.workspace, args.harness or detect_local_harnesses(),
             schedule=args.schedule, force=args.force, dry_run=args.dry_run, notifications=args.notify,
@@ -182,19 +214,25 @@ def run(args: argparse.Namespace) -> Any:
     if command == "session-end":
         return launch_session_end(root, args.source, json_data(args.data))
     if command == "doctor":
+        if args.check_recall:
+            return {"recall": check_recall(root)}
         return doctor(root, adapters_for(args))
+    if command == "status" or (command == "recall" and not args.task_id):
+        with preview_home(root) as tmp:
+            snapshot = LearningEngine(tmp)
+            if command == "status":
+                return {
+                    "home": str(root),
+                    "database": str(root / "state.db"),
+                    "learning": snapshot.metrics(),
+                    "skills": snapshot.store.registry()["skills"],
+                    "transcripts": snapshot.store.transcript_count(),
+                }
+            return snapshot.recall(args.query, args.capability, args.limit, args.project, args.include_other_projects)
     engine = LearningEngine(root)
     manager = SkillManager(root, engine)
     if command == "next":
         return next_actions(engine, manager)
-    if command == "status":
-        return {
-            "home": str(root),
-            "database": str(engine.store.path),
-            "learning": engine.metrics(),
-            "skills": engine.store.registry()["skills"],
-            "transcripts": engine.store.transcript_count(),
-        }
     if command == "recall":
         return engine.recall(
             args.query[0] if len(args.query) == 1 else args.query,
@@ -235,6 +273,9 @@ def print_human(command: str, result: dict[str, Any]) -> None:
         for action in result["actions"]:
             print(f"{action['reason']}\n  {action['command']}")
     elif command == "doctor":
+        if "recall" in result:
+            print_json(result)
+            return
         for check in result["checks"]:
             print(
                 f"{check['harness']}: cli={'ok' if check['cli_ready'] else 'missing'}, "
@@ -245,6 +286,9 @@ def print_human(command: str, result: dict[str, Any]) -> None:
             print(f"recent failure ({failure.get('source')}): {failure.get('error', '')}")
         print(f"next: {result['next']}")
     elif command == "setup":
+        if "instructions" in result:
+            print_json(result)
+            return
         for action in result["actions"]:
             print(f"{action['action']}: {action['harness']} -> {action['target']}")
             if action.get("requires_trust"):
@@ -313,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
             print_human(args.command, result)
         else:
             print_json(result)
+        if args.command == "inject" and args.require_tracking and result["mode"] != "tracked":
+            return 1
         return 1 if args.command == "auto" and result.get("status") == "degraded" else 0
     except (EvidenceError, ValidationError, KeyError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
         print_json({"error": type(error).__name__, "message": str(error)})

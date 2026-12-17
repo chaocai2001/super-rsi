@@ -165,7 +165,7 @@ class RepairAutomationTest(unittest.TestCase):
         def reviewer(adapter, transcript, recalls=None, timeout=None):
             return {"task_id": "b", "session_id": "b", "lesson": None, "applications": [{
                 "lesson_id": lesson["lesson_id"], "result": "harmed", "outcome_source": "test",
-                "observation_summary": "disabled tests should not be forced to run",
+                "observation_summary": "disabled tests should not be forced to run", "evidence_turn": 2,
             }]}
         def repairer(adapter, original, history, timeout):
             self.assertEqual(self.engine.store.get_lesson(original["lesson_id"])["status"], "quarantined")

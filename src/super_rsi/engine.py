@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .privacy import assert_public_text
-from .search import normalize_queries, score_lesson
+from .review import bounded_recalls
+from .search import capability_set, expand_query, normalize_queries, retrieval_score
 from .schema import (
     APPLICATION_RESULTS,
     EXTERNAL_SOURCES,
@@ -170,17 +171,20 @@ class LearningEngine:
         task_id: str | None = None,
         session_id: str = "manual",
         harness: str = "manual",
+        *,
+        idempotent: bool = False,
     ) -> list[dict[str, Any]]:
         queries = normalize_queries(query)
-        available = set(capabilities or [])
+        expansions = [extra for item in queries if (extra := expand_query(item))]
+        available = capability_set(capabilities or [])
         candidates = []
         for lesson in self.store.recall_lessons(project, include_other_projects):
-            if not set(lesson.get("required_capabilities", [])).issubset(available):
+            if not capability_set(lesson.get("required_capabilities", [])).issubset(available):
                 continue
             when = lesson["scope"].get("when", "")
             if not isinstance(when, str):
                 when = ""
-            score = max(score_lesson(lesson["statement"], when, item) for item in queries)
+            score = retrieval_score(lesson["statement"], when, queries, expansions)
             if score:
                 candidates.append((score, lesson["status"] == "stable", lesson))
         candidates.sort(key=lambda item: (-item[0], not item[1], item[2]["lesson_id"]))
@@ -197,29 +201,35 @@ class LearningEngine:
         ]
         if task_id and recalled:
             with self.store.transaction():
+                prior = {}
+                if idempotent:
+                    for row in self._task_recalls(session_id, harness, project or "default"):
+                        if row["task_id"] == task_id:
+                            prior.setdefault(row["lesson_id"], row)
+                now = utc_now()
                 current = []
                 for item in recalled:
                     lesson = self.store.get_lesson(item["lesson_id"])
-                    if lesson["status"] in {"provisional", "stable"}:
-                        current.append({
-                            **item, "status": lesson["status"],
-                            "recall_mode": "verified_rule" if lesson["status"] == "stable" else "provisional_hypothesis",
-                        })
+                    if lesson["status"] not in {"provisional", "stable"}:
+                        continue
+                    item["status"] = lesson["status"]
+                    item["recall_mode"] = "verified_rule" if lesson["status"] == "stable" else "provisional_hypothesis"
+                    record = prior.get(item["lesson_id"])
+                    existing = record is not None
+                    if not existing:
+                        record = {
+                            "usage_id": new_id("usage"), "lesson_id": item["lesson_id"],
+                            "task_id": task_id, "session_id": session_id, "harness": harness,
+                            "project": project or "default", "result": "recalled",
+                            "query": query if isinstance(query, str) else "\n".join(queries),
+                            "recalled_at": now, "created_at": now,
+                        }
+                        if not self.store.add_usage(record):
+                            raise EvidenceError("could not record recall")
+                    if idempotent:
+                        item.update(usage_id=record["usage_id"], recalled_at=record["recalled_at"], existing=existing)
+                    current.append(item)
                 recalled = current
-                now = utc_now()
-                for lesson in recalled:
-                    self.store.add_usage({
-                        "usage_id": new_id("usage"),
-                        "lesson_id": lesson["lesson_id"],
-                        "task_id": task_id,
-                        "session_id": session_id,
-                        "harness": harness,
-                        "project": project or "default",
-                        "result": "recalled",
-                        "query": query if isinstance(query, str) else "\n".join(queries),
-                        "recalled_at": now,
-                        "created_at": now,
-                    })
         return recalled
 
     def apply_review(
@@ -228,10 +238,11 @@ class LearningEngine:
         review_event_id: str | None = None,
         harness: str = "manual",
         project: str = "default",
+        *, supplied_recalls: set[str] | None = None,
     ) -> dict[str, Any]:
         if review_event_id and self.store.get_transcript(review_event_id)["reviewed_at"]:
             return self._review_result(review_event_id, True)
-        context, candidate, applications = self._prepare_review(review, review_event_id, harness, project)
+        context, candidate, applications = self._prepare_review(review, review_event_id, harness, project, supplied_recalls)
         with self.store.transaction():
             if review_event_id and self.store.get_transcript(review_event_id)["reviewed_at"]:
                 return self._review_result(review_event_id, True)
@@ -250,8 +261,14 @@ class LearningEngine:
         recalls = self._task_recalls(payload["session_id"], payload["source"], payload.get("cwd") or "default")
         return _prospective_recalls(recalls, event)
 
+    def review_context_for_event(self, event: dict) -> tuple[list[dict], int]:
+        rows = self.recalls_for_event(event)
+        rules = self.store.review_rules({row["lesson_id"] for row in rows})
+        return bounded_recalls([{**row, **rules[row["lesson_id"]]} for row in rows])
+
     def _prepare_review(
         self, review: dict[str, Any], review_event_id: str | None, harness: str, project: str,
+        supplied_recalls: set[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
         """Validate model output and resolve usage references without writing records."""
         require_fields(review, ("task_id", "session_id"))
@@ -274,6 +291,8 @@ class LearningEngine:
         if not isinstance(review_applications, list):
             raise ValidationError("applications must be a list")
         recalls = self._task_recalls(review["session_id"], harness, project)
+        if supplied_recalls is not None:
+            recalls = [row for row in recalls if row["usage_id"] in supplied_recalls]
         applications = []
         applied_recalls = set()
         for application in review_applications:
@@ -289,11 +308,17 @@ class LearningEngine:
             require_enum(application.get("result"), APPLICATION_RESULTS, "result")
             lesson = self.store.get_lesson(application["lesson_id"])
             validate_usage_outcome(application)
+            if supplied_recalls is not None and event and application["outcome_source"] in EXTERNAL_SOURCES:
+                if not _has_observed_evidence(application, event):
+                    raise EvidenceError("external feedback requires a non-empty timestamped evidence_turn")
             eligible = _prospective_recalls(recalls, event, application) if event is not None else recalls
             task_id = application.get("task_id", context["task_id"])
             if not isinstance(task_id, str) or not task_id.strip():
                 raise ValidationError("application task_id must be a non-empty string")
             task_context = {**context, "task_id": task_id}
+            if supplied_recalls is not None and not application.get("recall_id"):
+                if sum(r["task_id"] == task_id and r["lesson_id"] == lesson["lesson_id"] for r in recalls) > 1:
+                    raise EvidenceError("ambiguous feedback requires recall_id")
             recall = self._matching_recall(eligible, application, task_context)
             self._validate_disabled_recall(lesson, recall)
             if recall["usage_id"] in applied_recalls:
@@ -635,6 +660,7 @@ class LearningEngine:
                 result: sum(item["result"] == result for item in usages)
                 for result in APPLICATION_RESULTS
             },
+            "reuse": reuse_metrics(usages),
             "externally_supported_improvement": any(
                 item["result"] == "helped"
                 and item["outcome_source"] in EXTERNAL_SOURCES
@@ -642,3 +668,26 @@ class LearningEngine:
                 for item in usages
             ),
         }
+
+
+def reuse_metrics(usages: list[dict]) -> dict:
+    def task(row):
+        return row["harness"], row["project"], row["session_id"], row["task_id"]
+
+    recalls = {row["usage_id"]: row for row in usages if row["result"] == "recalled"
+               and all(task(row)) and row["harness"] != "manual" and row["session_id"] != "manual"}
+    feedback, evaluated = set(), set()
+    for row in usages:
+        original = recalls.get(row.get("recall_id"))
+        if (not original or row["result"] not in APPLICATION_RESULTS or task(row) != task(original)
+                or row["lesson_id"] != original["lesson_id"] or (row.get("review_id") or "").startswith("public:")):
+            continue
+        feedback.add(row["recall_id"])
+        if row["outcome_source"] in EXTERNAL_SOURCES and row["result"] != "unknown":
+            evaluated.add(row["recall_id"])
+    return {
+        "tracked_tasks": len({task(row) for row in recalls.values()}),
+        "recalled_records": len(recalls), "with_feedback": len(feedback),
+        "without_feedback": len(recalls) - len(feedback), "externally_evaluated": len(evaluated),
+        "feedback_coverage": len(feedback) / len(recalls) if recalls else None,
+    }
