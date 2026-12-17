@@ -16,23 +16,42 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: v0.8.0
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Verify the tagged source and run tests
         run: |
           test "$(git rev-parse HEAD)" = 28e468f3739fa7a867759d7ea31b08941442e6d7
           test "$(git rev-parse 'v0.8.0^{commit}')" = "$(git rev-parse HEAD)"
+      - name: Install 0.8.0 and test dependencies
+        run: |
           python -m pip install build pytest -e .
           test "$(super-rsi --version)" = 0.8.0
+      - name: Test on Ubuntu
+        run: |
           # The five launchd tests require macOS and passed in the local 326-test run.
-          python -m pytest tests -q -k 'not launchd and not test_claude_setup_schedules_log_learning and not test_setup_installs_skills_and_previews_scheduler_without_global_changes'
+          python -m pytest tests -q --junitxml="$RUNNER_TEMP/tests.xml" -k 'not launchd and not test_claude_setup_schedules_log_learning and not test_setup_installs_skills_and_previews_scheduler_without_global_changes'
           bash -n install.sh
+      - name: Annotate test failures
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          path = Path(os.environ['RUNNER_TEMP']) / 'tests.xml'
+          if path.is_file():
+              for case in ET.parse(path).iter('testcase'):
+                  for error in case:
+                      if error.tag in ('failure', 'error'):
+                          text = (error.text or '')[-1000:].replace('%', '%25').replace('\n', '%0A').replace('\r', '%0D')
+                          print('::error::' + case.get('name') + ' ' + text)
+          PY
       - name: Build the wheel and verify a clean installation
         run: |
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
