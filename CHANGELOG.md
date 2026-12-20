@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-20
+
+### 修复
+
+- OpenCode 识别双引号包裹的多行评审提示、Super-Memory 消化任务和就绪检查，避免后台会话进入学习队列。旧积压在评审前也会复查。
+- Codex 沿父会话关系排除内部评审、学习、消化任务及其后代。含有 `subagent_history_start_ordinal` 的日志只收集分支自身的记录。
+- 新增与 Super-Memory 的跨项目回归测试，覆盖标题修改、消息追加、同毫秒编辑和工作会话重复入队。
+
+### 验证与升级
+
+macOS 上 329 项测试通过，包含使用模拟模型回复的七轮跨项目联测。现有 0.8.0 数据库无需迁移。建议同时更新到 [Super-Memory v0.2.8](https://github.com/chaocai2001/super-memory/releases/tag/v0.2.8)。
+
+安装包需要 Python 3.11 或更高版本。下载 wheel 和 `SHA256SUMS` 后，可运行 `shasum -a 256 -c SHA256SUMS` 校验。
+
+[完整变更](https://github.com/chaocai2001/super-rsi/compare/v0.8.0...v0.8.1)
+
 ## [0.8.0] - 2026-12-17
 
 ### 新功能
@@ -176,6 +192,7 @@
 
 旧版本数据不能直接交给 0.6.0 打开。已有安装应先停用后台学习并备份，在离线整理和完整性检查通过后再切换；也可以使用新的空数据目录。运行时不分发历史转换工具。
 
+[0.8.1]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.1
 [0.8.0]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0
 [0.7.2]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.2
 [0.7.1]: https://github.com/chaocai2001/super-rsi/releases/tag/v0.7.1

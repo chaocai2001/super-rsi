@@ -15,7 +15,6 @@ from .base import (
     decode_records,
     file_runs_auto,
     first_user_prompt,
-    is_memory_worker_prompt,
     is_worker_prompt,
     read_complete_chunk,
     strip_context_wrappers,
@@ -60,9 +59,9 @@ class CodexAdapter:
 
     def worker_session_status(self, path: Path, metadata_index: dict | None = None) -> bool | None:
         prompt = first_user_prompt(path, self._user_text)
-        if is_worker_prompt(prompt) or file_runs_auto(path, self._tool_calls):
-            return True
         metadata = self._metadata(path)
+        if self._internal(path, metadata, prompt):
+            return True
         parent = self._parent_id(metadata)
         if parent:
             if metadata_index is None:
@@ -77,10 +76,25 @@ class CodexAdapter:
                 if entry is None:
                     break
                 parent_path, parent_meta = entry
-                if is_memory_worker_prompt(first_user_prompt(parent_path, self._user_text)):
+                if self._internal(parent_path, parent_meta):
                     return True
                 parent = self._parent_id(parent_meta)
         return False if prompt else None
+
+    def _internal(self, path: Path, metadata: dict, prompt: str | None = None) -> bool:
+        if prompt is None:
+            prompt = first_user_prompt(path, self._user_text)
+        if is_worker_prompt(prompt):
+            return True
+        start = self._history_end(metadata)
+        if start and is_worker_prompt(first_user_prompt(path, self._user_text, start)):
+            return True
+        return file_runs_auto(path, self._tool_calls)
+
+    @staticmethod
+    def _history_end(metadata: dict) -> int:
+        ordinal = metadata.get("subagent_history_start_ordinal")
+        return ordinal if type(ordinal) is int and ordinal > 0 else 0
 
     @staticmethod
     def _parent_id(metadata: dict) -> str | None:
@@ -115,6 +129,15 @@ class CodexAdapter:
             started_at=metadata.get("timestamp") or "",
             source_file=str(path),
         )
+        # Forked rollouts copy parent records with new timestamps. The native
+        # ordinal is absolute, including the child's own metadata at line zero.
+        start = self._history_end(metadata)
+        if start:
+            with path.open("rb") as handle:
+                for _ in range(start):
+                    if not handle.readline():
+                        break
+                chunk = chunk[max(0, handle.tell() - offset):]
         for record in decode_records(chunk):
             if any(tool_runs_auto(name, arguments) for name, arguments in self._tool_calls(record)):
                 transcript.runs_auto = True

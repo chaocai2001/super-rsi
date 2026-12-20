@@ -44,6 +44,10 @@ class OpenCodeAdapter:
         self.storage_dir = self.data_dir / "storage"
         self._last_parse = {}
 
+    @staticmethod
+    def stored_worker_prompt(prompt: str) -> bool:
+        return is_worker_prompt(_task_prompt_text(prompt))
+
     def session_context(self, session_id: str) -> tuple[str | None, bool | None] | None:
         if self.db_path.is_file():
             with _read_db(self.db_path) as conn:
@@ -260,13 +264,14 @@ def _db_sessions(conn: _OpenCodeConnection, only_id: str | None = None) -> dict[
         if not columns:
             continue
         parent = "parent_id" if "parent_id" in columns else "NULL"
-        query = f"SELECT id, directory, time_created, {parent} FROM {table}"
-        for session_id, directory, created, parent_id in conn.execute(
+        title = "title" if "title" in columns else "NULL"
+        query = f"SELECT id, directory, time_created, {parent}, {title} FROM {table}"
+        for session_id, directory, created, parent_id, label in conn.execute(
             query + (" WHERE id = ?" if only_id else ""), (only_id,) if only_id else (),
         ):
             sessions[session_id] = {
                 "directory": directory or "",
-                "created": created or 0, "parent": parent_id,
+                "created": created or 0, "parent": parent_id, "title": label,
             }
     return sessions
 
@@ -399,6 +404,11 @@ def _task_prompt_text(text: str) -> str:
         try:
             decoded, end = json.JSONDecoder().raw_decode(text)
         except json.JSONDecodeError:
+            # OpenCode run can surround a multi-line argument with literal
+            # quotes without escaping newlines or the JSON inside the prompt.
+            inner = text[1:-1].strip()
+            if text.endswith('"') and "\n" in text and is_worker_prompt(inner):
+                return inner
             return text
         if not isinstance(decoded, str):
             return text
@@ -447,6 +457,8 @@ def _worker_status(session_id, get_session, classify, own_statuses) -> bool | No
         session = get_session(session_id)
         if session is None:
             break
+        if session.get("title") in ("super-memory digest", "super-memory digest readiness"):
+            return True
         if session_id not in own_statuses:
             own_statuses[session_id] = classify(session_id)
         status = own_statuses[session_id]
@@ -563,7 +575,7 @@ def _json_sessions(storage_dir: Path) -> dict[str, dict]:
             continue
         session_id = data.get("id") or path.stem
         sessions[session_id] = {
-            "path": path, "parent": data.get("parentID"),
+            "path": path, "parent": data.get("parentID"), "title": data.get("title"),
             "directory": data.get("directory") or "", "created": (data.get("time") or {}).get("created") or 0,
         }
     return sessions
@@ -608,13 +620,13 @@ def _json_worker_status(storage_dir: Path, data: dict, stem: str) -> bool | None
 
     def get_session(sid):
         if sid == session_id:
-            return {"parent": data.get("parentID")}
+            return {"parent": data.get("parentID"), "title": data.get("title")}
         if not isinstance(sid, str) or Path(sid).name != sid:
             return None
         for directory in (storage_dir / "session").glob("*"):
             path = directory / f"{sid}.json"
             if path.is_file() and (parent := _load_json(path)) is not None:
-                return {"parent": parent.get("parentID")}
+                return {"parent": parent.get("parentID"), "title": parent.get("title")}
         return None
 
     return _worker_status(session_id, get_session, lambda sid: _json_own_status(storage_dir, sid), {})

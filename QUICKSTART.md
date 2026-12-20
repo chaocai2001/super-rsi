@@ -2,7 +2,7 @@
 
 **English** | [简体中文](QUICKSTART.zh-CN.md)
 
-Super-RSI 0.8.0 learns reusable experience from real task logs. Everyday use requires only **recalling experience, working normally, and learning automatically**—no handwritten prediction or observation JSON is needed.
+Super-RSI 0.8.1 learns reusable experience from real task logs. Everyday use requires only **recalling experience, working normally, and learning automatically**—no handwritten prediction or observation JSON is needed.
 
 ## Let an Agent Install It
 
@@ -133,6 +133,6 @@ The agent asks for confirmation again and then performs the rollback. For comman
 
 Automatic operations include log synchronization, review, lesson generation, usage history, status calculation, quarantine of faulty rules, bounded automatic revision, archiving of ineffective rules, and deactivation of associated managed Skills.
 
-Version 0.8.0 retains the SQLite format from 0.6.0 and provides no import or automatic upgrade from older versions. After updating source code from 0.7.x, run `./install.sh --force` to upgrade; existing databases, reviewer order, and history remain in use. Existing data in older formats must be cleaned up offline first, or you can use a new empty data directory. Skills are not retired based on publication age or days without recorded use; they are deactivated under the protection rules when associated rules become invalid.
+Version 0.8.1 retains the SQLite format from 0.6.0 and provides no import or automatic upgrade from older versions. After updating source code from 0.7.x, run `./install.sh --force` to upgrade; existing databases, reviewer order, and history remain in use. Existing data in older formats must be cleaned up offline first, or you can use a new empty data directory. Skills are not retired based on publication age or days without recorded use; they are deactivated under the protection rules when associated rules become invalid.
 
 Human action remains required for cross-project recall, sanitized publication, Skill publication, script evaluation, rollback, forced overwrite, and locking.

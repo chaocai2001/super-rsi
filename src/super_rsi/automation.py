@@ -398,7 +398,8 @@ def _select_pending_reviews(
                 worker_status = adapter.worker_session_status(source_path)
             else:
                 prompt = next((prompt for transcript in transcripts if (prompt := transcript_prompt(transcript))), "")
-                worker_status = is_worker_prompt(prompt) if prompt else None
+                classify = getattr(adapter, "stored_worker_prompt", is_worker_prompt)
+                worker_status = classify(prompt) if prompt else None
             session_status[key] = worker_status
         worker_status = session_status[key]
         if worker_status is None:

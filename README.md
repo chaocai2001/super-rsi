@@ -4,9 +4,9 @@
 
 A cross-harness experiential learning system for agents: it distills lessons from real task logs, validates them on similar tasks, and optionally publishes reliable lessons as portable, rollback-capable Agent Skills.
 
-Current version: **0.8.0**. See the [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0) for downloads and [CHANGELOG.md](CHANGELOG.md) for version changes.
+Current version: **0.8.1**. See the [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.1) for downloads and [CHANGELOG.md](CHANGELOG.md) for version changes.
 
-Version 0.8.0 adds task-based recall through `inject`, feedback coverage statistics, and read-only similarity checks for all four clients. Reviewers receive complete rules and their applicability scopes. Retrying the same task preserves the original recall time. Existing 0.7.x databases require no migration.
+Version 0.8.1 filters internal workers and skips inherited Codex history. Existing 0.7.x and 0.8.0 databases require no migration.
 
 Think of it as a learner that reflects on its work: **have an experience → distill a lesson → apply it again → revise it from feedback → turn it into a guide**. This analogy is only an aid to understanding: the system improves behavior through external records and Skills; it does not train models or modify weights.
 
@@ -76,7 +76,7 @@ Even without a dedicated prefix on the first message, actually invoking `super-r
 
 Review and revision subprocesses inherit `SUPER_RSI_WORKER=1`; their SessionEnd hooks and nested `auto` calls exit immediately to prevent recursive learning. Codex continues to use `--ephemeral`. These protections require neither a session blocklist nor a database schema change.
 
-Super-RSI also excludes distillation sessions initiated by [super-memory](https://github.com/chaocai2001/super-memory), recognizing the `super-memory digest` prefix and historical Chinese worker prompts. Derived sessions in Codex and OpenCode are excluded as well when their parent relationship can be established from logs. Log collection and backlog rechecks use the same rules. Ordinary discussion, quotations, or later messages mentioning these prompts do not trigger exclusion. Super-RSI filters super-memory sessions independently and never calls its CLI; super-memory's own exclusion rules handle filtering in the opposite direction.
+Super-RSI also excludes distillation sessions initiated by [super-memory](https://github.com/chaocai2001/super-memory), recognizing the `super-memory digest` prefix and historical Chinese worker prompts. Codex and OpenCode exclude descendants of either system’s workers when parent links are available. Codex skips inherited records before `subagent_history_start_ordinal`. OpenCode recognizes literal quotes around multiline worker prompts and the reserved titles `super-memory digest` and `super-memory digest readiness`. Log collection and backlog rechecks use the same rules. Ordinary discussion, quotations, or later messages mentioning these prompts do not trigger exclusion. Super-RSI filters super-memory sessions independently and never calls its CLI; super-memory's own exclusion rules handle filtering in the opposite direction.
 
 ### Lessons: How Experience Gains and Loses Trust
 
@@ -372,7 +372,7 @@ After manually rewriting and sanitizing a stable Lesson, you can publicize it as
 
 ## Data Format
 
-Version 0.8.0 retains the SQLite format from 0.6.0 (`PRAGMA user_version = 1`), with `lessons` and `usage_records` as the learning business tables. Opening an existing database in the current format only checks its version; it does not perform an upgrade or request an initialization write transaction.
+Version 0.8.1 retains the SQLite format from 0.6.0 (`PRAGMA user_version = 1`), with `lessons` and `usage_records` as the learning business tables. Opening an existing database in the current format only checks its version; it does not perform an upgrade or request an initialization write transaction.
 
 Unmarked databases and other versions produce explicit errors. They are not converted automatically, and no `migrate` command is provided. In the current format, Lesson IDs are generated from rule, scope, and project; usage and publication references consistently point to that ID. Candidates must contain the actual package and its bound hash. Publication recovery requires complete before/after snapshots and no longer reconstructs files from old metadata.
 

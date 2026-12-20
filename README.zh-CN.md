@@ -4,9 +4,9 @@
 
 跨 harness 的 agent 经验学习系统：从真实任务日志总结经验，在相似任务中验证，并把可靠经验可选地发布为可移植、可回滚的 Agent Skill。
 
-当前版本：**0.8.0**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.0)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.8.1**。下载见 [GitHub Release](https://github.com/chaocai2001/super-rsi/releases/tag/v0.8.1)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-0.8.0 为四个客户端增加 `inject` 任务召回、反馈覆盖统计和只读相似经验检查。评审会收到完整规则与适用范围，重试同一任务时保留首次召回时间。现有 0.7.x 数据库无需迁移。
+0.8.1 修复了后台会话误收录与 Codex 子会话重复处理父会话历史的问题。已有 0.7.x 和 0.8.0 数据库无需迁移。
 
 可以把它想成一个会复盘的学习者：**经历事情 → 总结经验 → 再次实践 → 根据反馈修正 → 整理成操作指南**。这是帮助理解的类比；系统通过外部记录和 Skill 改善行为，不训练模型、不修改权重。
 
@@ -76,7 +76,7 @@ flowchart TD
 
 评审和修订子进程继承 `SUPER_RSI_WORKER=1`，其 SessionEnd 钩子及嵌套 `auto` 调用直接退出，避免递归启动学习。Codex 继续使用 `--ephemeral`。这些保护不需要会话黑名单或数据库结构变更。
 
-Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 和 OpenCode 中能从日志确认父会话关系的派生会话一并排除。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
+Super-RSI 也会排除 [super-memory](https://github.com/chaocai2001/super-memory) 发起的蒸馏会话，识别 `super-memory digest` 及历史中文 worker 提示；Codex 和 OpenCode 会沿父会话关系排除两个系统的工作会话及其后代。Codex 按 `subagent_history_start_ordinal` 跳过继承的历史。OpenCode 识别用双引号包裹的多行工作提示和保留标题 `super-memory digest`、`super-memory digest readiness`。日志收集和旧积压复查使用同一规则，普通讨论、引用和后续消息中提到这些提示不会触发排除。Super-RSI 独立过滤 super-memory 会话，不调用其 CLI；super-memory 对 Super-RSI 会话的反向过滤由 super-memory 自身的排除规则负责。
 
 ### Lesson：经验如何获得、失去信任
 
@@ -372,7 +372,7 @@ super-rsi setup --workspace "$PWD" --harness codex --harness kimi --harness clau
 
 ## 数据格式
 
-0.8.0 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
+0.8.1 沿用 0.6.0 的 SQLite 格式（`PRAGMA user_version = 1`），学习业务表为 `lessons` 和 `usage_records`。已有当前格式的数据库打开时只检查版本，不执行升级或申请初始化写事务。
 
 未标记或其他版本的数据库会明确报错，不自动转换，不提供 `migrate` 命令。当前格式的 Lesson ID 按规则、scope 和项目生成，使用记录与发布引用统一指向该 ID。候选必须包含实际包及绑定 hash，发布恢复必须具备完整的 before/after 快照，不再从旧元数据补建文件。
 

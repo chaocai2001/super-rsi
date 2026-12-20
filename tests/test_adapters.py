@@ -279,6 +279,40 @@ class CodexAdapterTest(unittest.TestCase):
             self.assertEqual(len(deltas), 2)
             self.assertEqual([turn["text"] for turn in deltas[1]["payload"]["turns"]], ["later outcome"])
 
+    def test_fork_excludes_worker_ancestors_and_only_ingests_local_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adapter = CodexAdapter(root)
+            parent, child, nested = (root / f"{name}.jsonl" for name in ("parent", "child", "nested"))
+
+            def message(text):
+                return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text}}
+
+            header = {"type": "session_meta", "payload": {"id": "parent"}}
+            write_jsonl(parent, [header, message("super-rsi review task")])
+            fork = {"type": "session_meta", "payload": {
+                "id": "child", "parent_thread_id": "parent", "subagent_history_start_ordinal": 3,
+            }}
+            write_jsonl(child, [fork, header, message("copied"), message("child work")])
+            write_jsonl(nested, [{"type": "session_meta", "payload": {"id": "nested", "forked_from_id": "child"}},
+                                 message("nested work")])
+            self.assertEqual(adapter.find_log_files(), [])
+            write_jsonl(parent, [header, message("ordinary"), {
+                "type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                                                    "arguments": json.dumps({"cmd": "super-rsi auto"})},
+            }])
+            self.assertTrue(adapter.worker_session_status(nested))
+            write_jsonl(parent, [header, message("ordinary")])
+            self.assertEqual(set(adapter.find_log_files()), {parent, child, nested})
+            for offset in (0, len(child.read_bytes().splitlines(keepends=True)[0])):
+                transcript, end = adapter.parse_file(child, offset)
+                self.assertEqual([t.text for t in transcript.turns], ["child work"])
+                self.assertEqual(end, child.stat().st_size)
+            write_jsonl(child, [fork, header, message("copied"), message("child work"), message("next")])
+            self.assertEqual([t.text for t in adapter.parse_file(child, end)[0].turns], ["next"])
+            write_jsonl(child, [fork, header, message("copied"), message("super-rsi learning worker")])
+            self.assertEqual(adapter.find_log_files(), [parent])
+
     def test_memory_workers_and_descendants_are_excluded_across_parent_formats(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

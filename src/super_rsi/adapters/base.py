@@ -115,11 +115,13 @@ def content_text(content, text_types: frozenset[str] = frozenset({"text"})) -> s
     return "\n".join(part for part in parts if part)
 
 
-def first_user_prompt(path: Path, user_text) -> str:
+def first_user_prompt(path: Path, user_text, start: int = 0) -> str:
     """Read only through the first complete, meaningful user message."""
     try:
         with path.open("rb") as handle:
-            for line in handle:
+            for ordinal, line in enumerate(handle):
+                if ordinal < start:
+                    continue
                 if not line.endswith(b"\n"):
                     break
                 for record in decode_records(line):
